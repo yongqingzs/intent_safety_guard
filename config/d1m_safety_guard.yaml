@@ -1,0 +1,78 @@
+intent_safety_guard:
+  ros__parameters:
+    # Topic interfaces (D1M-B defaults)
+    cloud_topic: "/lidar/airy"
+    odom_topic: "/odometry_horizon"
+    path_topic: "/local_path"
+    cloud_in_body_frame: true
+    path_in_body_frame: true
+    allow_stationary_without_odom: true
+    odom_timeout: 0.5
+    path_timeout: 0.5
+    publish_markers: true
+    default_marker_frame: "body"
+
+    # Cluster tracker (tuned for D1M-B: ~0.9m length x ~0.6m width, RoboSense Airy height band)
+    tracker:
+      z_min: 0.15
+      z_max: 1.80
+      max_range: 8.0
+      ego_x_min: -0.55
+      ego_x_max: 0.55
+      ego_y_min: -0.40
+      ego_y_max: 0.40
+      voxel_leaf_size: 0.08
+      cluster_eps: 0.35
+      cluster_min_points: 4
+      max_cluster_size: 1.60
+      min_cluster_radius: 0.18
+      max_association_dist: 0.90
+      max_size_diff: 0.80
+      process_noise_pos: 0.08
+      process_noise_vel: 0.80
+      meas_noise_pos: 0.05
+      history_length: 12
+      min_track_frames: 3
+      dynamic_speed_thresh: 0.30
+      max_plausible_speed: 4.50
+      min_displacement_for_dynamic: 0.15
+      max_missed_frames: 4
+
+    # 4-intent Markov predictor (FORWARD, LEFT, RIGHT, STOP)
+    predictor:
+      pred_steps: 15
+      pred_dt: 0.10
+      z_score: 1.645
+      min_turning_time: 1.5
+      max_turning_time: 3.0
+      front_angle_deg: 30.0
+      stop_velocity_thresh: 0.20
+      max_front_prob: 0.55
+      prob_scale: 1.5
+      base_uncertainty_rate: 0.08
+
+    # Risk evaluation & anti-chatter hysteresis
+    risk:
+      robot_half_width: 0.32
+      robot_half_length: 0.45
+      corridor_margin: 0.20
+      default_lookahead: 3.0
+      corridor_sample_step: 0.25
+      max_corridor_length: 5.0
+      robot_braking_decel: 1.0
+      robot_response_delay: 0.35
+      ttc_margin: 0.40
+      min_intent_prob: 0.15
+      min_closing_speed: 0.35
+      head_on_ttc_thresh: 1.8
+      multi_crossing_count: 2
+      crossing_horizon: 2.0
+      imminent_crossing_ttc: 1.0
+      min_passable_width: 0.85
+      corridor_cross_section_half_width: 1.5
+      static_point_radius: 0.10
+      crowd_radius: 3.0
+      crowd_count_threshold: 3
+      trigger_confirm_frames: 2
+      imminent_ttc: 0.8
+      clear_hold_duration: 0.8
