@@ -24,6 +24,13 @@ struct IntentPredictorConfig
     double max_front_prob = 0.55;
     double prob_scale = 1.5;
     double base_uncertainty_rate = 0.08;
+
+    // Optional semantic class-conditioning (UNKNOWN uses 1.0 / 0.0 baseline)
+    double person_uncertainty_scale = 1.35;
+    double person_turning_time_scale = 0.80;
+    double vehicle_uncertainty_scale = 0.90;
+    double vehicle_forward_prob_boost = 0.15;
+    double animal_uncertainty_scale = 1.45;
 };
 
 class IntentPredictor
@@ -107,6 +114,14 @@ class IntentPredictor
             normalize(P);
         }
 
+        if (obs.semantic_class == SemanticClass::VEHICLE &&
+            std::hypot(obs.vx, obs.vy) > cfg_.stop_velocity_thresh &&
+            cfg_.vehicle_forward_prob_boost > 0.0)
+        {
+            P(static_cast<int>(IntentType::FORWARD)) += cfg_.vehicle_forward_prob_boost;
+            normalize(P);
+        }
+
         return {P(0), P(1), P(2), P(3)};
     }
 
@@ -120,6 +135,8 @@ class IntentPredictor
         pred.vy = obs.vy;
         pred.radius = obs.radius;
         pred.is_dynamic = obs.is_dynamic;
+        pred.semantic_class = obs.semantic_class;
+        pred.semantic_confidence = obs.semantic_confidence;
         pred.intent_probs = estimateIntentProbabilities(obs);
 
         for (int i = 0; i < kNumIntents; ++i)
@@ -204,6 +221,22 @@ class IntentPredictor
         traj.probability = prob;
         traj.steps.resize(static_cast<size_t>(cfg_.pred_steps) + 1);
 
+        double uncertainty_scale = 1.0;
+        double turning_time_scale = 1.0;
+        if (obs.semantic_class == SemanticClass::PERSON)
+        {
+            uncertainty_scale = std::max(0.1, cfg_.person_uncertainty_scale);
+            turning_time_scale = std::max(0.2, cfg_.person_turning_time_scale);
+        }
+        else if (obs.semantic_class == SemanticClass::VEHICLE)
+        {
+            uncertainty_scale = std::max(0.1, cfg_.vehicle_uncertainty_scale);
+        }
+        else if (obs.semantic_class == SemanticClass::ANIMAL)
+        {
+            uncertainty_scale = std::max(0.1, cfg_.animal_uncertainty_scale);
+        }
+
         const double speed = std::hypot(obs.vx, obs.vy);
         if (intent == IntentType::STOP || speed <= cfg_.stop_velocity_thresh)
         {
@@ -211,7 +244,7 @@ class IntentPredictor
             for (int k = 0; k <= cfg_.pred_steps; ++k)
             {
                 const double t = k * cfg_.pred_dt;
-                traj.steps[k] = PredictedStep{t, obs.x, obs.y, obs.radius + creep * t};
+                traj.steps[k] = PredictedStep{t, obs.x, obs.y, obs.radius + creep * uncertainty_scale * t};
             }
             return traj;
         }
@@ -248,8 +281,10 @@ class IntentPredictor
         {
             // LEFT (+1) or RIGHT (-1) turning
             const double sign = (intent == IntentType::LEFT) ? 1.0 : -1.0;
-            const double omega_min = (0.5 * M_PI) / cfg_.max_turning_time;
-            const double omega_max = (0.5 * M_PI) / cfg_.min_turning_time;
+            const double min_turn_t = std::max(0.2, cfg_.min_turning_time * turning_time_scale);
+            const double max_turn_t = std::max(min_turn_t + 0.1, cfg_.max_turning_time * turning_time_scale);
+            const double omega_min = (0.5 * M_PI) / max_turn_t;
+            const double omega_max = (0.5 * M_PI) / min_turn_t;
             constexpr std::array<double, 3> omega_fracs{0.0, 0.5, 1.0};
             constexpr std::array<double, 3> vel_scales{0.8, 1.0, 1.2};
             constexpr std::array<double, 2> end_fracs{0.5, 1.0};
@@ -295,7 +330,8 @@ class IntentPredictor
                 var_y += dy * dy;
             }
             const double std_r = std::sqrt(std::max(var_x, var_y) * inv_n);
-            const double radius = obs.radius + cfg_.z_score * std_r + cfg_.base_uncertainty_rate * t;
+            const double radius =
+                obs.radius + uncertainty_scale * (cfg_.z_score * std_r + cfg_.base_uncertainty_rate * t);
             traj.steps[k] = PredictedStep{t, mean_x, mean_y, radius};
 
             if (k < cfg_.pred_steps)

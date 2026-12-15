@@ -1,6 +1,7 @@
 #include "intent_safety_guard/cluster_tracker.hpp"
 #include "intent_safety_guard/intent_predictor.hpp"
 #include "intent_safety_guard/risk_evaluator.hpp"
+#include "intent_safety_guard/semantic_fuser.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -333,6 +334,195 @@ void testRiskClearForRecedingAndFarLateral()
     }
 }
 
+void testSemanticParsing()
+{
+    check(parseSemanticClass("person") == SemanticClass::PERSON, "parse person");
+    check(parseSemanticClass("  PEDESTRIAN ") == SemanticClass::PERSON, "parse uppercase/trimmed pedestrian");
+    check(parseSemanticClass("0") == SemanticClass::PERSON, "parse COCO 0 -> PERSON");
+    check(parseSemanticClass("Forklift") == SemanticClass::VEHICLE, "parse Forklift -> VEHICLE");
+    check(parseSemanticClass("2") == SemanticClass::VEHICLE, "parse COCO 2 -> VEHICLE");
+    check(parseSemanticClass("dog") == SemanticClass::ANIMAL, "parse dog -> ANIMAL");
+    check(parseSemanticClass("16") == SemanticClass::ANIMAL, "parse COCO 16 -> ANIMAL");
+    check(parseSemanticClass("Chair") == SemanticClass::STATIC_OBJECT, "parse Chair -> STATIC_OBJECT");
+    check(parseSemanticClass("56") == SemanticClass::STATIC_OBJECT, "parse COCO 56 -> STATIC_OBJECT");
+    check(parseSemanticClass("unknown_widget") == SemanticClass::UNKNOWN, "parse unknown -> UNKNOWN");
+    check(std::string(semanticClassName(SemanticClass::PERSON)) == "PERSON", "name PERSON");
+    check(std::string(semanticClassName(SemanticClass::VEHICLE)) == "VEHICLE", "name VEHICLE");
+    check(std::string(semanticClassName(SemanticClass::ANIMAL)) == "ANIMAL", "name ANIMAL");
+    check(std::string(semanticClassName(SemanticClass::STATIC_OBJECT)) == "STATIC_OBJECT", "name STATIC_OBJECT");
+    check(std::string(semanticClassName(SemanticClass::UNKNOWN)) == "UNKNOWN", "name UNKNOWN");
+}
+
+void testSemanticFuserProjectionAndFusion()
+{
+    SemanticFuserConfig cfg;
+    cfg.enabled = true;
+    cfg.semantic_hold_duration = 1.0;
+    cfg.confidence_alpha = 0.6;
+    cfg.semantic_dynamic_speed_thresh = 0.18;
+    cfg.semantic_min_track_frames = 2;
+    cfg.static_suppress_speed_thresh = 0.55;
+    SemanticFuser fuser(cfg);
+
+    // 1. Projection checks: in-FOV, behind camera, out-of-FOV
+    double u0 = 0.0, v0 = 0.0, u1 = 0.0, v1 = 0.0;
+    const auto ahead = makeTrack(100, 3.0, 0.0, 0.0, 0.0, 0.30, false);
+    check(fuser.projectTrackToImage(ahead, 0.0, 0.0, 0.0, false, u0, v0, u1, v1),
+          "ahead track projects into image");
+    check(u0 < 320.0 && u1 > 320.0, "centered track straddles principal point cx=320");
+
+    const auto behind = makeTrack(101, -2.0, 0.0, 0.0, 0.0, 0.30, false);
+    check(!fuser.projectTrackToImage(behind, 0.0, 0.0, 0.0, false, u0, v0, u1, v1),
+          "track behind camera does not project");
+
+    const auto far_side = makeTrack(102, 1.0, 5.0, 0.0, 0.0, 0.25, false);
+    check(!fuser.projectTrackToImage(far_side, 0.0, 0.0, 0.0, false, u0, v0, u1, v1),
+          "far lateral track out of FOV does not project");
+
+    // World-frame projection: robot at (10, 5, yaw=pi/2), track at (10, 8) -> 3m directly ahead in body frame
+    const auto ahead_world = makeTrack(103, 10.0, 8.0, 0.0, 0.0, 0.30, false);
+    check(fuser.projectTrackToImage(ahead_world, 10.0, 5.0, 0.5 * M_PI, true, u0, v0, u1, v1),
+          "world-frame track ahead of rotated robot projects into image");
+    check(u0 < 320.0 && u1 > 320.0, "world-frame centered track straddles cx=320");
+
+    // 2. Association, confidence smoothing, dynamic promotion, static suppression, TTL expiry
+    TrackedObstacle slow_person = makeTrack(104, 3.0, 0.0, -0.20, 0.0, 0.30, false);
+    slow_person.age_frames = 2;
+    slow_person.is_dynamic = false; // below pure-LiDAR 3-frame / 0.30 m/s threshold
+
+    TrackedObstacle jitter_chair = makeTrack(105, 3.0, 1.1, 0.40, 0.0, 0.25, true);
+    jitter_chair.age_frames = 5;
+    jitter_chair.is_dynamic = true; // false positive from jitter
+
+    double pu0 = 0.0, pv0 = 0.0, pu1 = 0.0, pv1 = 0.0;
+    double cu0 = 0.0, cv0 = 0.0, cu1 = 0.0, cv1 = 0.0;
+    check(fuser.projectTrackToImage(slow_person, 0.0, 0.0, 0.0, false, pu0, pv0, pu1, pv1),
+          "slow_person projects");
+    check(fuser.projectTrackToImage(jitter_chair, 0.0, 0.0, 0.0, false, cu0, cv0, cu1, cv1),
+          "jitter_chair projects");
+
+    std::vector<SemanticDetection2D> dets;
+    dets.push_back(SemanticDetection2D{pu0, pv0, pu1, pv1, SemanticClass::PERSON, 0.80, "person"});
+    dets.push_back(SemanticDetection2D{cu0, cv0, cu1, cv1, SemanticClass::STATIC_OBJECT, 0.90, "chair"});
+
+    std::vector<TrackedObstacle> tracks{slow_person, jitter_chair};
+    const int matched1 = fuser.fuse(tracks, dets, true, 0.0, 0.0, 0.0, false, 10.0);
+    check(matched1 == 2, "both tracks matched semantically");
+    check(tracks[0].semantic_class == SemanticClass::PERSON, "slow_person labeled PERSON");
+    check(tracks[0].is_dynamic, "slow_person promoted to dynamic at age=2, speed=0.20");
+    check(tracks[1].semantic_class == SemanticClass::STATIC_OBJECT, "jitter_chair labeled STATIC_OBJECT");
+    check(!tracks[1].is_dynamic, "jitter_chair false-positive dynamic suppressed");
+
+    // Confidence smoothing on second frame with score 0.90: 0.6*0.9 + 0.4*0.8 = 0.86
+    dets[0].score = 0.90;
+    fuser.fuse(tracks, dets, true, 0.0, 0.0, 0.0, false, 10.1);
+    check(std::abs(tracks[0].semantic_confidence - 0.86) < 1e-6, "confidence smoothed via EMA");
+
+    // Stale detections within hold duration retain semantic label
+    const int held = fuser.fuse(tracks, dets, false, 0.0, 0.0, 0.0, false, 10.8);
+    check(held == 2, "semantic labels held while within semantic_hold_duration");
+
+    // Stale detections past hold duration expire back to UNKNOWN
+    const int expired = fuser.fuse(tracks, dets, false, 0.0, 0.0, 0.0, false, 11.5);
+    check(expired == 0, "semantic labels expire after semantic_hold_duration");
+    check(tracks[0].semantic_class == SemanticClass::UNKNOWN, "expired track reverts to UNKNOWN");
+    check(tracks[0].semantic_confidence == 0.0, "expired confidence resets to 0");
+}
+
+void testClassAwarePredictor()
+{
+    IntentPredictor predictor;
+
+    const auto unk = makeTrack(200, 3.0, 0.0, -1.0, 0.0, 0.25, true);
+    auto person = unk;
+    person.semantic_class = SemanticClass::PERSON;
+    person.semantic_confidence = 0.90;
+    auto vehicle = unk;
+    vehicle.semantic_class = SemanticClass::VEHICLE;
+    vehicle.semantic_confidence = 0.90;
+    auto animal = unk;
+    animal.semantic_class = SemanticClass::ANIMAL;
+    animal.semantic_confidence = 0.85;
+
+    const auto pred_unk = predictor.predictObstacle(unk);
+    const auto pred_person = predictor.predictObstacle(person);
+    const auto pred_vehicle = predictor.predictObstacle(vehicle);
+    const auto pred_animal = predictor.predictObstacle(animal);
+
+    const int fwd = static_cast<int>(IntentType::FORWARD);
+    check(pred_person.semantic_class == SemanticClass::PERSON, "prediction preserves PERSON class");
+    check(pred_person.trajectories[fwd].steps.back().radius >
+              pred_unk.trajectories[fwd].steps.back().radius,
+          "PERSON expands predicted uncertainty radius over UNKNOWN");
+    check(pred_animal.trajectories[fwd].steps.back().radius >
+              pred_person.trajectories[fwd].steps.back().radius,
+          "ANIMAL expands predicted uncertainty radius over PERSON");
+    check(pred_vehicle.trajectories[fwd].steps.back().radius <
+              pred_unk.trajectories[fwd].steps.back().radius,
+          "VEHICLE has tighter uncertainty radius than UNKNOWN");
+    check(pred_vehicle.intent_probs[fwd] > pred_unk.intent_probs[fwd],
+          "VEHICLE boosts FORWARD probability over UNKNOWN");
+}
+
+void testClassAwareRiskEvaluator()
+{
+    IntentPredictor predictor;
+    const std::vector<Point2D> empty_path;
+    const std::vector<Point2D> no_static;
+
+    // 1. Head-on PERSON -> head_on_person
+    {
+        RiskEvaluatorConfig rcfg;
+        rcfg.trigger_confirm_frames = 2;
+        RiskEvaluator evaluator(rcfg);
+
+        auto p = makeTrack(300, 3.5, 0.0, -1.0, 0.0, 0.25, true);
+        p.semantic_class = SemanticClass::PERSON;
+        p.semantic_confidence = 0.88;
+        const auto preds = predictor.predictAll({p});
+
+        evaluator.evaluate(0.0, 0.0, 0.0, 0.5, empty_path, preds, no_static, 1.0);
+        const auto d = evaluator.evaluate(0.0, 0.0, 0.0, 0.5, empty_path, preds, no_static, 1.1);
+        check(d.should_stop, "head-on person triggers stop");
+        check(d.reason == "head_on_person", "reason is head_on_person (got: " + d.reason + ")");
+        check(d.person_count == 1 && d.semantic_matched_count == 1, "person & semantic counts populated");
+    }
+
+    // 2. Head-on VEHICLE -> head_on_vehicle
+    {
+        RiskEvaluatorConfig rcfg;
+        rcfg.trigger_confirm_frames = 2;
+        RiskEvaluator evaluator(rcfg);
+
+        auto v = makeTrack(301, 4.0, 0.0, -1.5, 0.0, 0.45, true);
+        v.semantic_class = SemanticClass::VEHICLE;
+        v.semantic_confidence = 0.92;
+        const auto preds = predictor.predictAll({v});
+
+        evaluator.evaluate(0.0, 0.0, 0.0, 0.5, empty_path, preds, no_static, 1.0);
+        const auto d = evaluator.evaluate(0.0, 0.0, 0.0, 0.5, empty_path, preds, no_static, 1.1);
+        check(d.should_stop, "head-on vehicle triggers stop");
+        check(d.reason == "head_on_vehicle", "reason is head_on_vehicle (got: " + d.reason + ")");
+        check(d.vehicle_count == 1 && d.semantic_matched_count == 1, "vehicle & semantic counts populated");
+    }
+
+    // 3. Stationary confirmed PERSON inside corridor within person_near_corridor_dist -> person_in_corridor
+    {
+        RiskEvaluatorConfig rcfg;
+        rcfg.person_near_corridor_dist = 1.8;
+        RiskEvaluator evaluator(rcfg);
+
+        auto p = makeTrack(302, 1.4, 0.0, 0.0, 0.0, 0.25, false);
+        p.semantic_class = SemanticClass::PERSON;
+        p.semantic_confidence = 0.85;
+        const auto preds = predictor.predictAll({p});
+
+        const auto d = evaluator.evaluate(0.0, 0.0, 0.0, 0.4, empty_path, preds, no_static, 1.0);
+        check(d.should_stop, "stationary confirmed person in corridor triggers immediate stop");
+        check(d.reason == "person_in_corridor", "reason is person_in_corridor (got: " + d.reason + ")");
+    }
+}
+
 } // namespace
 
 int main()
@@ -346,6 +536,10 @@ int main()
         testRiskMultiCrossing();
         testRiskNarrowDynamicCrowd();
         testRiskClearForRecedingAndFarLateral();
+        testSemanticParsing();
+        testSemanticFuserProjectionAndFusion();
+        testClassAwarePredictor();
+        testClassAwareRiskEvaluator();
         std::cout << g_checks << " intent_safety_guard checks passed\n";
         return 0;
     }

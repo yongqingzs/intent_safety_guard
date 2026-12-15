@@ -418,6 +418,24 @@ class ClusterTracker
         return out;
     }
 
+    void applySemanticUpdates(const std::vector<TrackedObstacle> &updated_tracks)
+    {
+        for (const auto &upd : updated_tracks)
+        {
+            for (auto &tr : tracks_)
+            {
+                if (tr.obs.id == upd.id)
+                {
+                    tr.obs.semantic_class = upd.semantic_class;
+                    tr.obs.semantic_confidence = upd.semantic_confidence;
+                    tr.obs.semantic_last_seen = upd.semantic_last_seen;
+                    tr.obs.is_dynamic = upd.is_dynamic;
+                    break;
+                }
+            }
+        }
+    }
+
   private:
     struct InternalTrack
     {

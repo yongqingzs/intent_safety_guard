@@ -23,6 +23,7 @@ find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
+find_package(vision_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(Eigen3 REQUIRED)
 
@@ -43,6 +44,7 @@ ament_target_dependencies(safety_guard_node
   geometry_msgs
   diagnostic_msgs
   visualization_msgs
+  vision_msgs
   pcl_conversions
 )
 

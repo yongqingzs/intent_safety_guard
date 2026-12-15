@@ -48,6 +48,16 @@ struct RiskEvaluatorConfig
     int trigger_confirm_frames = 2;
     double imminent_ttc = 0.8;
     double clear_hold_duration = 0.8;
+
+    // Semantic class-aware risk parameters (UNKNOWN uses 0.0 / 1.0 baseline)
+    double person_extra_radius = 0.15;
+    double person_ttc_scale = 1.25;
+    double person_near_corridor_dist = 1.8;
+    double person_confidence_thresh = 0.55;
+    double vehicle_extra_radius = 0.10;
+    double vehicle_ttc_scale = 1.40;
+    double animal_extra_radius = 0.15;
+    double animal_ttc_scale = 1.25;
 };
 
 class RiskEvaluator
@@ -91,36 +101,91 @@ class RiskEvaluator
         int dynamic_count = 0;
         int crowd_count = 0;
         int crossing_count = 0;
+        int semantic_matched_count = 0;
+        int person_count = 0;
+        int vehicle_count = 0;
         bool head_on_triggered = false;
+        SemanticClass head_on_class = SemanticClass::UNKNOWN;
         bool imminent_crossing_triggered = false;
+        SemanticClass imminent_crossing_class = SemanticClass::UNKNOWN;
+        bool person_in_corridor_triggered = false;
         double min_ttc = std::numeric_limits<double>::infinity();
         std::vector<size_t> threatening_stations;
 
         for (const auto &pred : predictions)
         {
+            if (pred.semantic_class != SemanticClass::UNKNOWN)
+                semantic_matched_count += 1;
+            if (pred.semantic_class == SemanticClass::PERSON)
+                person_count += 1;
+            else if (pred.semantic_class == SemanticClass::VEHICLE)
+                vehicle_count += 1;
+
+            const double rx = pred.x - robot_x;
+            const double ry = pred.y - robot_y;
+            const double dist_to_robot = std::hypot(rx, ry);
+            const double forward_proj = rx * std::cos(robot_yaw) + ry * std::sin(robot_yaw);
+
+            // Confirmed PERSON inside the corridor within person_near_corridor_dist triggers immediately
+            // even before speed/track-age crosses the pure-LiDAR dynamic threshold.
+            if (pred.semantic_class == SemanticClass::PERSON &&
+                pred.semantic_confidence >= cfg_.person_confidence_thresh &&
+                dist_to_robot <= cfg_.person_near_corridor_dist &&
+                forward_proj >= -cfg_.robot_half_length)
+            {
+                double nearest_dist = std::numeric_limits<double>::infinity();
+                for (size_t si = 0; si < corridor.size(); ++si)
+                {
+                    const double d = std::hypot(pred.x - corridor[si].x, pred.y - corridor[si].y);
+                    nearest_dist = std::min(nearest_dist, d);
+                }
+                if (nearest_dist <= corridor_half_width + pred.radius + cfg_.person_extra_radius)
+                {
+                    person_in_corridor_triggered = true;
+                    min_ttc = std::min(min_ttc, 0.0);
+                }
+            }
+
             if (!pred.is_dynamic)
                 continue;
             dynamic_count += 1;
 
-            const double dist_to_robot = std::hypot(pred.x - robot_x, pred.y - robot_y);
             if (dist_to_robot <= cfg_.crowd_radius)
                 crowd_count += 1;
 
+            double extra_radius = 0.0;
+            double ttc_scale = 1.0;
+            if (pred.semantic_class == SemanticClass::PERSON)
+            {
+                extra_radius = std::max(0.0, cfg_.person_extra_radius);
+                ttc_scale = std::max(1.0, cfg_.person_ttc_scale);
+            }
+            else if (pred.semantic_class == SemanticClass::VEHICLE)
+            {
+                extra_radius = std::max(0.0, cfg_.vehicle_extra_radius);
+                ttc_scale = std::max(1.0, cfg_.vehicle_ttc_scale);
+            }
+            else if (pred.semantic_class == SemanticClass::ANIMAL)
+            {
+                extra_radius = std::max(0.0, cfg_.animal_extra_radius);
+                ttc_scale = std::max(1.0, cfg_.animal_ttc_scale);
+            }
+
+            const double obs_head_on_ttc_limit = head_on_ttc_limit * ttc_scale;
+            const double obs_imminent_crossing_ttc = cfg_.imminent_crossing_ttc * ttc_scale;
+            const double obs_eval_horizon = std::max(obs_head_on_ttc_limit, cfg_.crossing_horizon);
+
             // Compute closing speed relative to robot along line-of-sight
-            const double rx = pred.x - robot_x;
-            const double ry = pred.y - robot_y;
-            const double r_norm = std::hypot(rx, ry);
             const double robot_vx = safe_speed * std::cos(robot_yaw);
             const double robot_vy = safe_speed * std::sin(robot_yaw);
             double closing_speed = 0.0;
-            if (r_norm > 1e-4)
+            if (dist_to_robot > 1e-4)
             {
                 // Positive when obstacle and robot move toward each other
-                closing_speed = -((pred.vx - robot_vx) * rx + (pred.vy - robot_vy) * ry) / r_norm;
+                closing_speed = -((pred.vx - robot_vx) * rx + (pred.vy - robot_vy) * ry) / dist_to_robot;
             }
 
             // Check if obstacle is behind robot and moving away
-            const double forward_proj = rx * std::cos(robot_yaw) + ry * std::sin(robot_yaw);
             if (forward_proj < -cfg_.robot_half_length && closing_speed <= 0.0)
                 continue;
 
@@ -135,7 +200,7 @@ class RiskEvaluator
 
                 for (const auto &step : traj.steps)
                 {
-                    if (step.t > std::max(head_on_ttc_limit, cfg_.crossing_horizon))
+                    if (step.t > obs_eval_horizon)
                         break;
 
                     size_t nearest_idx = 0;
@@ -150,7 +215,7 @@ class RiskEvaluator
                         }
                     }
 
-                    const double hit_radius = corridor_half_width + step.radius;
+                    const double hit_radius = corridor_half_width + step.radius + extra_radius;
                     if (nearest_dist <= hit_radius)
                     {
                         if (step.t < obs_min_ttc)
@@ -172,13 +237,18 @@ class RiskEvaluator
                 min_ttc = std::min(min_ttc, obs_min_ttc);
                 threatening_stations.push_back(obs_hit_station);
 
-                if (closing_speed >= cfg_.min_closing_speed && obs_min_ttc <= head_on_ttc_limit)
+                if (closing_speed >= cfg_.min_closing_speed && obs_min_ttc <= obs_head_on_ttc_limit)
                 {
                     head_on_triggered = true;
+                    if (head_on_class == SemanticClass::UNKNOWN || pred.semantic_class == SemanticClass::PERSON)
+                        head_on_class = pred.semantic_class;
                 }
-                if (obs_min_ttc <= cfg_.imminent_crossing_ttc)
+                if (obs_min_ttc <= obs_imminent_crossing_ttc)
                 {
                     imminent_crossing_triggered = true;
+                    if (imminent_crossing_class == SemanticClass::UNKNOWN ||
+                        pred.semantic_class == SemanticClass::PERSON)
+                        imminent_crossing_class = pred.semantic_class;
                 }
             }
 
@@ -210,7 +280,7 @@ class RiskEvaluator
         if (head_on_triggered)
         {
             raw_trigger = true;
-            raw_reason = "head_on";
+            raw_reason = semanticReason("head_on", head_on_class);
         }
         else if (multi_crossing_triggered)
         {
@@ -220,7 +290,12 @@ class RiskEvaluator
         else if (imminent_crossing_triggered)
         {
             raw_trigger = true;
-            raw_reason = "imminent_crossing";
+            raw_reason = semanticReason("imminent_crossing", imminent_crossing_class);
+        }
+        else if (person_in_corridor_triggered)
+        {
+            raw_trigger = true;
+            raw_reason = "person_in_corridor";
         }
         else if (narrow_crowd_triggered)
         {
@@ -277,12 +352,31 @@ class RiskEvaluator
         decision.reason = (state_ == GuardState::HOLD) ? last_reason_ : "clear";
         decision.dynamic_count = dynamic_count;
         decision.crossing_count = crossing_count;
+        decision.semantic_matched_count = semantic_matched_count;
+        decision.person_count = person_count;
+        decision.vehicle_count = vehicle_count;
         decision.min_ttc = min_ttc;
         decision.passable_width = min_passable_width;
         return decision;
     }
 
   private:
+    static std::string semanticReason(const std::string &base, SemanticClass cls)
+    {
+        switch (cls)
+        {
+            case SemanticClass::PERSON:
+                return base + "_person";
+            case SemanticClass::VEHICLE:
+                return base + "_vehicle";
+            case SemanticClass::ANIMAL:
+                return base + "_animal";
+            case SemanticClass::UNKNOWN:
+            case SemanticClass::STATIC_OBJECT:
+                return base;
+        }
+        return base;
+    }
     struct CorridorStation
     {
         double x = 0.0;

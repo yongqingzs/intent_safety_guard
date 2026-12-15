@@ -1,6 +1,7 @@
 #include "intent_safety_guard/cluster_tracker.hpp"
 #include "intent_safety_guard/intent_predictor.hpp"
 #include "intent_safety_guard/risk_evaluator.hpp"
+#include "intent_safety_guard/semantic_fuser.hpp"
 
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
@@ -8,9 +9,11 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <vision_msgs/msg/detection2_d_array.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
@@ -77,10 +80,11 @@ class SafetyGuardNode : public rclcpp::Node
         createInterfaces();
         RCLCPP_INFO(get_logger(),
                     "intent_safety_guard started (cloud=%s, odom=%s, path=%s, cloud_in_body_frame=%s, "
-                    "allow_stationary_without_odom=%s)",
+                    "allow_stationary_without_odom=%s, semantic_fusion=%s)",
                     cloud_topic_.c_str(), odom_topic_.c_str(), path_topic_.c_str(),
                     cloud_in_body_frame_ ? "true" : "false",
-                    allow_stationary_without_odom_ ? "true" : "false");
+                    allow_stationary_without_odom_ ? "true" : "false",
+                    semantic_fuser_.config().enabled ? "true" : "false");
     }
 
   private:
@@ -136,6 +140,16 @@ class SafetyGuardNode : public rclcpp::Node
         pc.prob_scale = declare_parameter<double>("predictor.prob_scale", pc.prob_scale);
         pc.base_uncertainty_rate =
             declare_parameter<double>("predictor.base_uncertainty_rate", pc.base_uncertainty_rate);
+        pc.person_uncertainty_scale =
+            declare_parameter<double>("predictor.person_uncertainty_scale", pc.person_uncertainty_scale);
+        pc.person_turning_time_scale =
+            declare_parameter<double>("predictor.person_turning_time_scale", pc.person_turning_time_scale);
+        pc.vehicle_uncertainty_scale =
+            declare_parameter<double>("predictor.vehicle_uncertainty_scale", pc.vehicle_uncertainty_scale);
+        pc.vehicle_forward_prob_boost =
+            declare_parameter<double>("predictor.vehicle_forward_prob_boost", pc.vehicle_forward_prob_boost);
+        pc.animal_uncertainty_scale =
+            declare_parameter<double>("predictor.animal_uncertainty_scale", pc.animal_uncertainty_scale);
         predictor_.setConfig(pc);
 
         RiskEvaluatorConfig rc;
@@ -163,7 +177,60 @@ class SafetyGuardNode : public rclcpp::Node
         rc.trigger_confirm_frames = declare_parameter<int>("risk.trigger_confirm_frames", rc.trigger_confirm_frames);
         rc.imminent_ttc = declare_parameter<double>("risk.imminent_ttc", rc.imminent_ttc);
         rc.clear_hold_duration = declare_parameter<double>("risk.clear_hold_duration", rc.clear_hold_duration);
+        rc.person_extra_radius = declare_parameter<double>("risk.person_extra_radius", rc.person_extra_radius);
+        rc.person_ttc_scale = declare_parameter<double>("risk.person_ttc_scale", rc.person_ttc_scale);
+        rc.person_near_corridor_dist =
+            declare_parameter<double>("risk.person_near_corridor_dist", rc.person_near_corridor_dist);
+        rc.person_confidence_thresh =
+            declare_parameter<double>("risk.person_confidence_thresh", rc.person_confidence_thresh);
+        rc.vehicle_extra_radius = declare_parameter<double>("risk.vehicle_extra_radius", rc.vehicle_extra_radius);
+        rc.vehicle_ttc_scale = declare_parameter<double>("risk.vehicle_ttc_scale", rc.vehicle_ttc_scale);
+        rc.animal_extra_radius = declare_parameter<double>("risk.animal_extra_radius", rc.animal_extra_radius);
+        rc.animal_ttc_scale = declare_parameter<double>("risk.animal_ttc_scale", rc.animal_ttc_scale);
         evaluator_.setConfig(rc);
+
+        SemanticFuserConfig sc;
+        sc.enabled = declare_parameter<bool>("semantic_fusion.enabled", sc.enabled);
+        detection_topic_ =
+            declare_parameter<std::string>("semantic_fusion.detection_topic", "/perception/detections_2d");
+        camera_info_topic_ =
+            declare_parameter<std::string>("semantic_fusion.camera_info_topic", "/camera/camera_info");
+        detection_timeout_ = declare_parameter<double>("semantic_fusion.detection_timeout", 0.5);
+        sc.intrinsics.image_width =
+            declare_parameter<int>("semantic_fusion.image_width", sc.intrinsics.image_width);
+        sc.intrinsics.image_height =
+            declare_parameter<int>("semantic_fusion.image_height", sc.intrinsics.image_height);
+        sc.intrinsics.fx = declare_parameter<double>("semantic_fusion.fx", sc.intrinsics.fx);
+        sc.intrinsics.fy = declare_parameter<double>("semantic_fusion.fy", sc.intrinsics.fy);
+        sc.intrinsics.cx = declare_parameter<double>("semantic_fusion.cx", sc.intrinsics.cx);
+        sc.intrinsics.cy = declare_parameter<double>("semantic_fusion.cy", sc.intrinsics.cy);
+        sc.cam_x = declare_parameter<double>("semantic_fusion.cam_x", sc.cam_x);
+        sc.cam_y = declare_parameter<double>("semantic_fusion.cam_y", sc.cam_y);
+        sc.cam_z = declare_parameter<double>("semantic_fusion.cam_z", sc.cam_z);
+        sc.cam_roll_deg = declare_parameter<double>("semantic_fusion.cam_roll_deg", sc.cam_roll_deg);
+        sc.cam_pitch_deg = declare_parameter<double>("semantic_fusion.cam_pitch_deg", sc.cam_pitch_deg);
+        sc.cam_yaw_deg = declare_parameter<double>("semantic_fusion.cam_yaw_deg", sc.cam_yaw_deg);
+        sc.obj_z_min = declare_parameter<double>("semantic_fusion.obj_z_min", sc.obj_z_min);
+        sc.obj_z_max = declare_parameter<double>("semantic_fusion.obj_z_max", sc.obj_z_max);
+        sc.min_depth = declare_parameter<double>("semantic_fusion.min_depth", sc.min_depth);
+        sc.min_detection_score =
+            declare_parameter<double>("semantic_fusion.min_detection_score", sc.min_detection_score);
+        sc.min_iou = declare_parameter<double>("semantic_fusion.min_iou", sc.min_iou);
+        sc.bbox_expand_ratio =
+            declare_parameter<double>("semantic_fusion.bbox_expand_ratio", sc.bbox_expand_ratio);
+        sc.semantic_hold_duration =
+            declare_parameter<double>("semantic_fusion.semantic_hold_duration", sc.semantic_hold_duration);
+        sc.confidence_alpha =
+            declare_parameter<double>("semantic_fusion.confidence_alpha", sc.confidence_alpha);
+        sc.high_confidence_thresh =
+            declare_parameter<double>("semantic_fusion.high_confidence_thresh", sc.high_confidence_thresh);
+        sc.semantic_dynamic_speed_thresh = declare_parameter<double>(
+            "semantic_fusion.semantic_dynamic_speed_thresh", sc.semantic_dynamic_speed_thresh);
+        sc.semantic_min_track_frames =
+            declare_parameter<int>("semantic_fusion.semantic_min_track_frames", sc.semantic_min_track_frames);
+        sc.static_suppress_speed_thresh = declare_parameter<double>(
+            "semantic_fusion.static_suppress_speed_thresh", sc.static_suppress_speed_thresh);
+        semantic_fuser_.setConfig(sc);
     }
 
     void createInterfaces()
@@ -177,6 +244,16 @@ class SafetyGuardNode : public rclcpp::Node
         sub_path_ = create_subscription<nav_msgs::msg::Path>(
             path_topic_, rclcpp::QoS(1),
             std::bind(&SafetyGuardNode::pathCallback, this, std::placeholders::_1));
+
+        if (semantic_fuser_.config().enabled)
+        {
+            sub_detections_ = create_subscription<vision_msgs::msg::Detection2DArray>(
+                detection_topic_, rclcpp::SensorDataQoS().keep_last(5),
+                std::bind(&SafetyGuardNode::detectionsCallback, this, std::placeholders::_1));
+            sub_camera_info_ = create_subscription<sensor_msgs::msg::CameraInfo>(
+                camera_info_topic_, rclcpp::SensorDataQoS().keep_last(1),
+                std::bind(&SafetyGuardNode::cameraInfoCallback, this, std::placeholders::_1));
+        }
 
         pub_stop_ = create_publisher<std_msgs::msg::Bool>("/intent_safety_guard/stop_request", rclcpp::QoS(1));
         pub_status_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
@@ -208,6 +285,62 @@ class SafetyGuardNode : public rclcpp::Node
         }
         latest_path_frame_ = msg->header.frame_id;
         last_path_receive_ = steadyNowSec();
+    }
+
+    void detectionsCallback(const vision_msgs::msg::Detection2DArray::ConstSharedPtr msg)
+    {
+        latest_detections_.clear();
+        latest_detections_.reserve(msg->detections.size());
+        for (const auto &det : msg->detections)
+        {
+            if (det.results.empty())
+                continue;
+            double best_score = -1.0;
+            std::string best_label;
+            for (const auto &res : det.results)
+            {
+                if (res.hypothesis.score > best_score)
+                {
+                    best_score = res.hypothesis.score;
+                    best_label = res.hypothesis.class_id;
+                }
+            }
+            if (best_score < 0.0)
+                continue;
+
+            const double cx = det.bbox.center.position.x;
+            const double cy = det.bbox.center.position.y;
+            const double half_sx = 0.5 * det.bbox.size_x;
+            const double half_sy = 0.5 * det.bbox.size_y;
+            if (half_sx <= 0.0 || half_sy <= 0.0)
+                continue;
+
+            SemanticDetection2D sd;
+            sd.u_min = cx - half_sx;
+            sd.v_min = cy - half_sy;
+            sd.u_max = cx + half_sx;
+            sd.v_max = cy + half_sy;
+            sd.raw_label = best_label;
+            sd.semantic_class = parseSemanticClass(best_label);
+            sd.score = best_score;
+            latest_detections_.push_back(std::move(sd));
+        }
+        last_detection_receive_ = steadyNowSec();
+        has_detections_ = true;
+    }
+
+    void cameraInfoCallback(const sensor_msgs::msg::CameraInfo::ConstSharedPtr msg)
+    {
+        if (msg->width == 0 || msg->height == 0 || msg->k[0] <= 0.0 || msg->k[4] <= 0.0)
+            return;
+        CameraIntrinsics intr;
+        intr.image_width = static_cast<int>(msg->width);
+        intr.image_height = static_cast<int>(msg->height);
+        intr.fx = msg->k[0];
+        intr.fy = msg->k[4];
+        intr.cx = msg->k[2];
+        intr.cy = msg->k[5];
+        semantic_fuser_.updateIntrinsics(intr);
     }
 
     void cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
@@ -275,9 +408,31 @@ class SafetyGuardNode : public rclcpp::Node
         last_cloud_time_ = t_start;
         tracker_.update(clusters, dt);
 
-        const auto all_tracks = tracker_.tracks();
-        const auto dyn_tracks = tracker_.dynamicTracks();
-        const auto predictions = predictor_.predictAll(dyn_tracks);
+        auto all_tracks = tracker_.tracks();
+        const bool semantic_enabled = semantic_fuser_.config().enabled;
+        const bool semantic_active =
+            semantic_enabled && has_detections_ && ((t_start - last_detection_receive_) <= detection_timeout_);
+        if (semantic_enabled)
+        {
+            semantic_fuser_.fuse(all_tracks, latest_detections_, semantic_active,
+                                 eval_rx, eval_ry, eval_ryaw, use_world_frame, t_start);
+            tracker_.applySemanticUpdates(all_tracks);
+        }
+
+        std::vector<TrackedObstacle> dyn_tracks;
+        std::vector<TrackedObstacle> eval_tracks;
+        dyn_tracks.reserve(all_tracks.size());
+        eval_tracks.reserve(all_tracks.size());
+        for (const auto &tr : all_tracks)
+        {
+            if (tr.missed_frames > 0)
+                continue;
+            if (tr.is_dynamic)
+                dyn_tracks.push_back(tr);
+            if (tr.is_dynamic || tr.semantic_class != SemanticClass::UNKNOWN)
+                eval_tracks.push_back(tr);
+        }
+        const auto predictions = predictor_.predictAll(eval_tracks);
 
         // Build static obstacle points in the evaluation frame (exclude points inside dynamic tracks)
         std::vector<Point2D> static_points;
@@ -332,7 +487,7 @@ class SafetyGuardNode : public rclcpp::Node
         pub_stop_->publish(stop_msg);
 
         // Publish diagnostics status
-        publishStatus(decision, filtered_2d.size(), proc_ms, odom_fresh);
+        publishStatus(decision, filtered_2d.size(), proc_ms, odom_fresh, semantic_enabled, semantic_active);
 
         // Publish RViz markers
         if (publish_markers_ && pub_markers_->get_subscription_count() > 0)
@@ -344,7 +499,12 @@ class SafetyGuardNode : public rclcpp::Node
         }
     }
 
-    void publishStatus(const SafetyDecision &decision, size_t cloud_points, double proc_ms, bool odom_fresh)
+    void publishStatus(const SafetyDecision &decision,
+                       size_t cloud_points,
+                       double proc_ms,
+                       bool odom_fresh,
+                       bool semantic_enabled,
+                       bool semantic_active)
     {
         diagnostic_msgs::msg::DiagnosticArray arr;
         arr.header.stamp = now();
@@ -374,6 +534,11 @@ class SafetyGuardNode : public rclcpp::Node
         addKV("cloud_points", std::to_string(cloud_points));
         addKV("processing_ms", formatDouble(proc_ms, 2));
         addKV("odom_fresh", odom_fresh ? "true" : "false");
+        addKV("semantic_enabled", semantic_enabled ? "true" : "false");
+        addKV("semantic_active", semantic_active ? "true" : "false");
+        addKV("semantic_matched_count", std::to_string(decision.semantic_matched_count));
+        addKV("person_count", std::to_string(decision.person_count));
+        addKV("vehicle_count", std::to_string(decision.vehicle_count));
 
         arr.status.push_back(st);
         pub_status_->publish(arr);
@@ -413,9 +578,37 @@ class SafetyGuardNode : public rclcpp::Node
             cyl.scale.x = 2.0 * tr.radius;
             cyl.scale.y = 2.0 * tr.radius;
             cyl.scale.z = 1.0;
-            if (tr.is_dynamic)
+            if (tr.semantic_class == SemanticClass::PERSON)
             {
-                cyl.color.r = decision.should_stop ? 1.0f : 1.0f;
+                cyl.color.r = 1.0f;
+                cyl.color.g = 0.0f;
+                cyl.color.b = 1.0f;
+                cyl.color.a = 0.80f;
+            }
+            else if (tr.semantic_class == SemanticClass::VEHICLE)
+            {
+                cyl.color.r = 0.0f;
+                cyl.color.g = 0.9f;
+                cyl.color.b = 1.0f;
+                cyl.color.a = 0.80f;
+            }
+            else if (tr.semantic_class == SemanticClass::ANIMAL)
+            {
+                cyl.color.r = 1.0f;
+                cyl.color.g = 0.65f;
+                cyl.color.b = 0.0f;
+                cyl.color.a = 0.80f;
+            }
+            else if (tr.semantic_class == SemanticClass::STATIC_OBJECT)
+            {
+                cyl.color.r = 0.6f;
+                cyl.color.g = 0.6f;
+                cyl.color.b = 0.6f;
+                cyl.color.a = 0.45f;
+            }
+            else if (tr.is_dynamic)
+            {
+                cyl.color.r = 1.0f;
                 cyl.color.g = decision.should_stop ? 0.1f : 0.6f;
                 cyl.color.b = 0.1f;
                 cyl.color.a = 0.75f;
@@ -428,6 +621,29 @@ class SafetyGuardNode : public rclcpp::Node
                 cyl.color.a = 0.35f;
             }
             arr.markers.push_back(cyl);
+
+            if (tr.semantic_class != SemanticClass::UNKNOWN)
+            {
+                visualization_msgs::msg::Marker label;
+                label.header.frame_id = frame_id;
+                label.header.stamp = stamp;
+                label.ns = "semantic_labels";
+                label.id = id++;
+                label.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+                label.action = visualization_msgs::msg::Marker::ADD;
+                label.pose.position.x = tr.x;
+                label.pose.position.y = tr.y;
+                label.pose.position.z = 1.3;
+                label.pose.orientation.w = 1.0;
+                label.scale.z = 0.25;
+                label.color.r = 1.0f;
+                label.color.g = 1.0f;
+                label.color.b = 1.0f;
+                label.color.a = 0.95f;
+                label.text = std::string(semanticClassName(tr.semantic_class)) + " " +
+                             formatDouble(tr.semantic_confidence, 2);
+                arr.markers.push_back(label);
+            }
 
             if (tr.is_dynamic && tr.speed > 0.05)
             {
@@ -516,16 +732,20 @@ class SafetyGuardNode : public rclcpp::Node
     std::string cloud_topic_;
     std::string odom_topic_;
     std::string path_topic_;
+    std::string detection_topic_;
+    std::string camera_info_topic_;
     bool cloud_in_body_frame_ = true;
     bool path_in_body_frame_ = true;
     bool allow_stationary_without_odom_ = true;
     double odom_timeout_ = 0.5;
     double path_timeout_ = 0.5;
+    double detection_timeout_ = 0.5;
     bool publish_markers_ = true;
     std::string default_marker_frame_ = "body";
 
     // State
     ClusterTracker tracker_;
+    SemanticFuser semantic_fuser_;
     IntentPredictor predictor_;
     RiskEvaluator evaluator_;
 
@@ -541,6 +761,10 @@ class SafetyGuardNode : public rclcpp::Node
     std::vector<Point2D> latest_path_points_;
     std::string latest_path_frame_;
 
+    bool has_detections_ = false;
+    double last_detection_receive_ = -1.0;
+    std::vector<SemanticDetection2D> latest_detections_;
+
     double last_cloud_time_ = -1.0;
     bool has_prev_frame_mode_ = false;
     bool prev_use_world_frame_ = false;
@@ -549,6 +773,8 @@ class SafetyGuardNode : public rclcpp::Node
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_cloud_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sub_odom_;
     rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr sub_path_;
+    rclcpp::Subscription<vision_msgs::msg::Detection2DArray>::SharedPtr sub_detections_;
+    rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr sub_camera_info_;
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_stop_;
     rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr pub_status_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_markers_;

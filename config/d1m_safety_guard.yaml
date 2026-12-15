@@ -50,6 +50,11 @@ intent_safety_guard:
       max_front_prob: 0.55
       prob_scale: 1.5
       base_uncertainty_rate: 0.08
+      person_uncertainty_scale: 1.35
+      person_turning_time_scale: 0.80
+      vehicle_uncertainty_scale: 0.90
+      vehicle_forward_prob_boost: 0.15
+      animal_uncertainty_scale: 1.45
 
     # Risk evaluation & anti-chatter hysteresis
     risk:
@@ -76,3 +81,42 @@ intent_safety_guard:
       trigger_confirm_frames: 2
       imminent_ttc: 0.8
       clear_hold_duration: 0.8
+      person_extra_radius: 0.15
+      person_ttc_scale: 1.25
+      person_near_corridor_dist: 1.8
+      person_confidence_thresh: 0.55
+      vehicle_extra_radius: 0.10
+      vehicle_ttc_scale: 1.40
+      animal_extra_radius: 0.15
+      animal_ttc_scale: 1.25
+
+    # Optional Vision/Semantic 2D detection fusion (disabled by default; graceful fallback to pure-LiDAR)
+    semantic_fusion:
+      enabled: false
+      detection_topic: "/perception/detections_2d"
+      camera_info_topic: "/camera/camera_info"
+      detection_timeout: 0.5
+      image_width: 640
+      image_height: 480
+      fx: 550.0
+      fy: 550.0
+      cx: 320.0
+      cy: 240.0
+      cam_x: 0.35
+      cam_y: 0.0
+      cam_z: 0.45
+      cam_roll_deg: 0.0
+      cam_pitch_deg: 0.0
+      cam_yaw_deg: 0.0
+      obj_z_min: 0.15
+      obj_z_max: 1.65
+      min_depth: 0.25
+      min_detection_score: 0.40
+      min_iou: 0.08
+      bbox_expand_ratio: 0.15
+      semantic_hold_duration: 1.0
+      confidence_alpha: 0.60
+      high_confidence_thresh: 0.55
+      semantic_dynamic_speed_thresh: 0.18
+      semantic_min_track_frames: 2
+      static_suppress_speed_thresh: 0.55
