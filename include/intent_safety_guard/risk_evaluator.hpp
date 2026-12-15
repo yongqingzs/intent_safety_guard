@@ -28,9 +28,12 @@ struct RiskEvaluatorConfig
     double ttc_margin = 0.40;
 
     // Rule 1: Head-on approaching obstacle
-    double min_intent_prob = 0.15;
+    double min_intent_prob = 0.25;
     double min_closing_speed = 0.35;
     double head_on_ttc_thresh = 1.8;
+    double head_on_max_lateral_offset = 1.35;
+    double head_on_min_inward_speed = 0.25;
+    double head_on_min_opposing_cos = 0.45;
 
     // Rule 2: Multi-crossing / imminent crossing
     int multi_crossing_count = 2;
@@ -232,12 +235,48 @@ class RiskEvaluator
                 }
             }
 
+            // Compute obstacle current lateral distance to corridor, inward speed, and opposing alignment
+            size_t obs_nearest_idx = 0;
+            double obs_lat_dist = std::numeric_limits<double>::infinity();
+            for (size_t si = 0; si < corridor.size(); ++si)
+            {
+                const double d = std::hypot(pred.x - corridor[si].x, pred.y - corridor[si].y);
+                if (d < obs_lat_dist)
+                {
+                    obs_lat_dist = d;
+                    obs_nearest_idx = si;
+                }
+            }
+            const auto &near_st = corridor[obs_nearest_idx];
+            const double dx_st = pred.x - near_st.x;
+            const double dy_st = pred.y - near_st.y;
+            const double signed_lat = dx_st * near_st.nx + dy_st * near_st.ny;
+            const double perp_lat_dist = std::abs(signed_lat);
+            const double lat_vel = pred.vx * near_st.nx + pred.vy * near_st.ny;
+            const double inward_speed = (perp_lat_dist > 1e-4)
+                                            ? ((signed_lat >= 0.0) ? -lat_vel : lat_vel)
+                                            : 0.0;
+            const double obs_speed = std::hypot(pred.vx, pred.vy);
+            double opposing_cos = 0.0;
+            if (obs_speed > 1e-4)
+            {
+                opposing_cos = -(pred.vx * near_st.tx + pred.vy * near_st.ty) / obs_speed;
+            }
+
             if (std::isfinite(obs_min_ttc))
             {
                 min_ttc = std::min(min_ttc, obs_min_ttc);
                 threatening_stations.push_back(obs_hit_station);
 
-                if (closing_speed >= cfg_.min_closing_speed && obs_min_ttc <= obs_head_on_ttc_limit)
+                const bool corridor_aligned =
+                    (perp_lat_dist <= cfg_.head_on_max_lateral_offset) ||
+                    (inward_speed >= cfg_.head_on_min_inward_speed);
+                const bool opposing_ok =
+                    (obs_speed >= 0.20) && (opposing_cos >= cfg_.head_on_min_opposing_cos);
+
+                if (closing_speed >= cfg_.min_closing_speed &&
+                    obs_min_ttc <= obs_head_on_ttc_limit &&
+                    corridor_aligned && opposing_ok)
                 {
                     head_on_triggered = true;
                     if (head_on_class == SemanticClass::UNKNOWN || pred.semantic_class == SemanticClass::PERSON)

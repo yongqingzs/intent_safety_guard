@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -41,6 +42,11 @@ double yawFromQuaternion(double x, double y, double z, double w)
     const double siny_cosp = 2.0 * (w * z + x * y);
     const double cosy_cosp = 1.0 - 2.0 * (y * y + z * z);
     return std::atan2(siny_cosp, cosy_cosp);
+}
+
+double wrapAngle(double a)
+{
+    return std::atan2(std::sin(a), std::cos(a));
 }
 
 bool hasXYZFields(const sensor_msgs::msg::PointCloud2 &msg)
@@ -88,6 +94,16 @@ class SafetyGuardNode : public rclcpp::Node
     }
 
   private:
+    struct OdomSample
+    {
+        double stamp_sec = 0.0;
+        double x = 0.0;
+        double y = 0.0;
+        double yaw = 0.0;
+        double speed = 0.0;
+        double yaw_rate = 0.0;
+    };
+
     void loadParameters()
     {
         cloud_topic_ = declare_parameter<std::string>("cloud_topic", "/lidar/airy");
@@ -126,6 +142,14 @@ class SafetyGuardNode : public rclcpp::Node
         tc.min_displacement_for_dynamic =
             declare_parameter<double>("tracker.min_displacement_for_dynamic", tc.min_displacement_for_dynamic);
         tc.max_missed_frames = declare_parameter<int>("tracker.max_missed_frames", tc.max_missed_frames);
+        tc.yaw_rate_speed_gain =
+            declare_parameter<double>("tracker.yaw_rate_speed_gain", tc.yaw_rate_speed_gain);
+        tc.yaw_rate_disp_gain =
+            declare_parameter<double>("tracker.yaw_rate_disp_gain", tc.yaw_rate_disp_gain);
+        tc.edge_gate_margin =
+            declare_parameter<double>("tracker.edge_gate_margin", tc.edge_gate_margin);
+        tc.edge_ego_vel_tol =
+            declare_parameter<double>("tracker.edge_ego_vel_tol", tc.edge_ego_vel_tol);
         tracker_.setConfig(tc);
 
         IntentPredictorConfig pc;
@@ -165,6 +189,12 @@ class SafetyGuardNode : public rclcpp::Node
         rc.min_intent_prob = declare_parameter<double>("risk.min_intent_prob", rc.min_intent_prob);
         rc.min_closing_speed = declare_parameter<double>("risk.min_closing_speed", rc.min_closing_speed);
         rc.head_on_ttc_thresh = declare_parameter<double>("risk.head_on_ttc_thresh", rc.head_on_ttc_thresh);
+        rc.head_on_max_lateral_offset =
+            declare_parameter<double>("risk.head_on_max_lateral_offset", rc.head_on_max_lateral_offset);
+        rc.head_on_min_inward_speed =
+            declare_parameter<double>("risk.head_on_min_inward_speed", rc.head_on_min_inward_speed);
+        rc.head_on_min_opposing_cos =
+            declare_parameter<double>("risk.head_on_min_opposing_cos", rc.head_on_min_opposing_cos);
         rc.multi_crossing_count = declare_parameter<int>("risk.multi_crossing_count", rc.multi_crossing_count);
         rc.crossing_horizon = declare_parameter<double>("risk.crossing_horizon", rc.crossing_horizon);
         rc.imminent_crossing_ttc = declare_parameter<double>("risk.imminent_crossing_ttc", rc.imminent_crossing_ttc);
@@ -269,10 +299,79 @@ class SafetyGuardNode : public rclcpp::Node
         const auto &q = msg->pose.pose.orientation;
         robot_yaw_ = yawFromQuaternion(q.x, q.y, q.z, q.w);
         robot_speed_ = std::hypot(msg->twist.twist.linear.x, msg->twist.twist.linear.y);
+        double wz = msg->twist.twist.angular.z;
+
+        const double now_steady = steadyNowSec();
+        double stamp_sec = rclcpp::Time(msg->header.stamp).seconds();
+        if (!std::isfinite(stamp_sec) || stamp_sec <= 0.0)
+            stamp_sec = now_steady;
+
+        if (std::abs(wz) < 1e-6 && !odom_buffer_.empty())
+        {
+            const auto &prev = odom_buffer_.back();
+            const double dt = stamp_sec - prev.stamp_sec;
+            if (dt > 1e-3 && dt < 0.5)
+            {
+                wz = wrapAngle(robot_yaw_ - prev.yaw) / dt;
+            }
+        }
+        robot_yaw_rate_ = wz;
+
+        if (!odom_buffer_.empty() && stamp_sec < odom_buffer_.back().stamp_sec)
+        {
+            odom_buffer_.clear();
+        }
+        odom_buffer_.push_back(OdomSample{stamp_sec, robot_x_, robot_y_, robot_yaw_, robot_speed_, wz});
+        while (odom_buffer_.size() > 64 ||
+               (odom_buffer_.size() > 2 && (stamp_sec - odom_buffer_.front().stamp_sec) > 1.0))
+        {
+            odom_buffer_.pop_front();
+        }
+
         if (!msg->header.frame_id.empty())
             odom_frame_id_ = msg->header.frame_id;
-        last_odom_receive_ = steadyNowSec();
+        last_odom_receive_ = now_steady;
         has_odom_ = true;
+    }
+
+    bool interpolateOdom(double query_stamp_sec, OdomSample &out) const
+    {
+        if (odom_buffer_.empty())
+            return false;
+        if (!std::isfinite(query_stamp_sec) || query_stamp_sec <= 0.0 || odom_buffer_.size() == 1)
+        {
+            out = odom_buffer_.back();
+            return true;
+        }
+        if (query_stamp_sec <= odom_buffer_.front().stamp_sec)
+        {
+            out = odom_buffer_.front();
+            return true;
+        }
+        if (query_stamp_sec >= odom_buffer_.back().stamp_sec)
+        {
+            out = odom_buffer_.back();
+            return true;
+        }
+        for (size_t i = 1; i < odom_buffer_.size(); ++i)
+        {
+            const auto &a = odom_buffer_[i - 1];
+            const auto &b = odom_buffer_[i];
+            if (query_stamp_sec <= b.stamp_sec)
+            {
+                const double span = b.stamp_sec - a.stamp_sec;
+                const double alpha = (span > 1e-6) ? std::clamp((query_stamp_sec - a.stamp_sec) / span, 0.0, 1.0) : 0.0;
+                out.stamp_sec = query_stamp_sec;
+                out.x = a.x + alpha * (b.x - a.x);
+                out.y = a.y + alpha * (b.y - a.y);
+                out.yaw = wrapAngle(a.yaw + alpha * wrapAngle(b.yaw - a.yaw));
+                out.speed = a.speed + alpha * (b.speed - a.speed);
+                out.yaw_rate = a.yaw_rate + alpha * (b.yaw_rate - a.yaw_rate);
+                return true;
+            }
+        }
+        out = odom_buffer_.back();
+        return true;
     }
 
     void pathCallback(const nav_msgs::msg::Path::ConstSharedPtr msg)
@@ -391,10 +490,18 @@ class SafetyGuardNode : public rclcpp::Node
         const auto filtered_2d = tracker_.filterPoints(raw_points);
         auto clusters = tracker_.clusterPoints(filtered_2d);
 
-        const double eval_rx = use_world_frame ? robot_x_ : 0.0;
-        const double eval_ry = use_world_frame ? robot_y_ : 0.0;
-        const double eval_ryaw = use_world_frame ? robot_yaw_ : 0.0;
-        const double eval_rspeed = odom_fresh ? robot_speed_ : 0.0;
+        OdomSample interp_odom{0.0, robot_x_, robot_y_, robot_yaw_, robot_speed_, robot_yaw_rate_};
+        if (odom_fresh)
+        {
+            const double cloud_stamp_sec = rclcpp::Time(msg->header.stamp).seconds();
+            interpolateOdom(cloud_stamp_sec, interp_odom);
+        }
+
+        const double eval_rx = use_world_frame ? interp_odom.x : 0.0;
+        const double eval_ry = use_world_frame ? interp_odom.y : 0.0;
+        const double eval_ryaw = use_world_frame ? interp_odom.yaw : 0.0;
+        const double eval_rspeed = odom_fresh ? interp_odom.speed : 0.0;
+        const double eval_yaw_rate = odom_fresh ? interp_odom.yaw_rate : 0.0;
 
         if (use_world_frame)
         {
@@ -406,7 +513,14 @@ class SafetyGuardNode : public rclcpp::Node
 
         const double dt = (last_cloud_time_ > 0.0) ? (t_start - last_cloud_time_) : 0.1;
         last_cloud_time_ = t_start;
-        tracker_.update(clusters, dt);
+        EgoMotionContext ego;
+        ego.valid = use_world_frame;
+        ego.x = eval_rx;
+        ego.y = eval_ry;
+        ego.vx = eval_rspeed * std::cos(eval_ryaw);
+        ego.vy = eval_rspeed * std::sin(eval_ryaw);
+        ego.yaw_rate = eval_yaw_rate;
+        tracker_.update(clusters, dt, ego);
 
         auto all_tracks = tracker_.tracks();
         const bool semantic_enabled = semantic_fuser_.config().enabled;
@@ -755,6 +869,8 @@ class SafetyGuardNode : public rclcpp::Node
     double robot_y_ = 0.0;
     double robot_yaw_ = 0.0;
     double robot_speed_ = 0.0;
+    double robot_yaw_rate_ = 0.0;
+    std::deque<OdomSample> odom_buffer_;
     std::string odom_frame_id_ = "odom";
 
     double last_path_receive_ = -1.0;

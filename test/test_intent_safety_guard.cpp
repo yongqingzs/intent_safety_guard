@@ -523,6 +523,102 @@ void testClassAwareRiskEvaluator()
     }
 }
 
+void testYawRateAdaptiveAndEdgeDriftSuppression()
+{
+    // 1. High yaw-rate (1.5 rad/s): static obstacle at 3.0 m with tangential pseudo-speed ~0.65 m/s
+    //    should NOT be falsely promoted to dynamic (eff_speed_thresh = 0.30 + 0.14*1.5*3.0 = 0.93 m/s).
+    {
+        ClusterTrackerConfig cfg;
+        cfg.min_track_frames = 3;
+        cfg.dynamic_speed_thresh = 0.30;
+        cfg.yaw_rate_speed_gain = 0.14;
+        cfg.yaw_rate_disp_gain = 0.08;
+        ClusterTracker tracker(cfg);
+
+        EgoMotionContext ego;
+        ego.valid = true;
+        ego.x = 0.0;
+        ego.y = 0.0;
+        ego.vx = 0.5;
+        ego.vy = 0.0;
+        ego.yaw_rate = 1.5;
+
+        const double dt = 0.1;
+        for (int f = 0; f < 6; ++f)
+        {
+            // Simulated tangential drift at 0.60 m/s at x=3.0
+            tracker.update({makeCluster(3.0, 0.06 * f)}, dt, ego);
+        }
+        check(tracker.dynamicTracks().empty(),
+              "high yaw-rate tangential pseudo-speed suppressed from dynamic classification");
+    }
+
+    // 2. FOV-edge co-moving drift: new track at dist=7.5m (>= 8.0-0.8) moving at ego velocity (1.8, 0.0)
+    //    should be suppressed from dynamic classification.
+    {
+        ClusterTrackerConfig cfg;
+        cfg.max_range = 8.0;
+        cfg.edge_gate_margin = 0.80;
+        cfg.edge_ego_vel_tol = 0.45;
+        cfg.min_track_frames = 3;
+        ClusterTracker tracker(cfg);
+
+        const double dt = 0.1;
+        for (int f = 0; f < 5; ++f)
+        {
+            const double rx = 1.8 * f * dt;
+            EgoMotionContext ego;
+            ego.valid = true;
+            ego.x = rx;
+            ego.y = 0.0;
+            ego.vx = 1.8;
+            ego.vy = 0.0;
+            ego.yaw_rate = 0.0;
+            tracker.update({makeCluster(rx + 7.5, 0.5)}, dt, ego);
+        }
+        check(tracker.dynamicTracks().empty(),
+              "FOV-edge co-moving cluster drift suppressed from dynamic classification");
+    }
+}
+
+void testParallelSafePassAndPerpendicularCrossing()
+{
+    IntentPredictor predictor;
+    const std::vector<Point2D> empty_path;
+    const std::vector<Point2D> no_static;
+
+    // 1. Parallel safe pass at 2.2 m lateral offset (opposite direction 1.2 m/s, robot moving 2.0 m/s)
+    //    must stay CLEAR (0 false triggers).
+    {
+        RiskEvaluator evaluator;
+        for (int f = 0; f < 10; ++f)
+        {
+            const double t = 1.0 + 0.1 * f;
+            const double rx = 2.0 * (t - 1.0);
+            const double ox = 7.0 - 1.2 * (t - 1.0);
+            const auto obs = makeTrack(400, ox, 2.2, -1.2, 0.0, 0.27, true);
+            const auto preds = predictor.predictAll({obs});
+            const auto d = evaluator.evaluate(rx, 0.0, 0.0, 2.0, empty_path, preds, no_static, t);
+            check(!d.should_stop, "parallel safe pass at 2.2 m lateral stays CLEAR");
+        }
+    }
+
+    // 2. Perpendicular crossing ahead of fast robot -> triggers imminent_crossing, NOT head_on.
+    {
+        RiskEvaluatorConfig rcfg;
+        rcfg.trigger_confirm_frames = 2;
+        RiskEvaluator evaluator(rcfg);
+
+        const auto obs = makeTrack(401, 2.5, -1.2, 0.0, 1.4, 0.27, true);
+        const auto preds = predictor.predictAll({obs});
+        evaluator.evaluate(0.0, 0.0, 0.0, 2.0, empty_path, preds, no_static, 1.0);
+        const auto d = evaluator.evaluate(0.0, 0.0, 0.0, 2.0, empty_path, preds, no_static, 1.1);
+        check(d.should_stop, "perpendicular crossing triggers stop");
+        check(d.reason == "imminent_crossing",
+              "perpendicular crossing reports imminent_crossing, not head_on (got: " + d.reason + ")");
+    }
+}
+
 } // namespace
 
 int main()
@@ -540,6 +636,8 @@ int main()
         testSemanticFuserProjectionAndFusion();
         testClassAwarePredictor();
         testClassAwareRiskEvaluator();
+        testYawRateAdaptiveAndEdgeDriftSuppression();
+        testParallelSafePassAndPerpendicularCrossing();
         std::cout << g_checks << " intent_safety_guard checks passed\n";
         return 0;
     }

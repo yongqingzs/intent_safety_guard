@@ -51,6 +51,22 @@ struct ClusterTrackerConfig
     double max_plausible_speed = 4.50;
     double min_displacement_for_dynamic = 0.15;
     int max_missed_frames = 4;
+
+    // Ego yaw-rate adaptive thresholds & FOV-edge co-moving drift suppression
+    double yaw_rate_speed_gain = 0.14;
+    double yaw_rate_disp_gain = 0.08;
+    double edge_gate_margin = 0.80;
+    double edge_ego_vel_tol = 0.45;
+};
+
+struct EgoMotionContext
+{
+    bool valid = false;
+    double x = 0.0;
+    double y = 0.0;
+    double vx = 0.0;
+    double vy = 0.0;
+    double yaw_rate = 0.0;
 };
 
 class ClusterTracker
@@ -233,7 +249,9 @@ class ClusterTracker
     }
 
     // Update Kalman-filtered tracks with current frame clusters (in tracking frame) and dt (seconds).
-    void update(const std::vector<Cluster2D> &clusters, double dt)
+    void update(const std::vector<Cluster2D> &clusters,
+                double dt,
+                const EgoMotionContext &ego = EgoMotionContext())
     {
         const double safe_dt = std::clamp(std::isfinite(dt) ? dt : 0.1, 0.01, 0.5);
 
@@ -342,7 +360,7 @@ class ClusterTracker
             tr.obs.missed_frames = 0;
 
             appendHistory(tr.obs);
-            updateDynamicVote(tr.obs);
+            updateDynamicVote(tr.obs, ego);
         }
 
         // 3. Handle unmatched existing tracks
@@ -460,10 +478,33 @@ class ClusterTracker
             obs.vel_hist.pop_front();
     }
 
-    void updateDynamicVote(TrackedObstacle &obs) const
+    void updateDynamicVote(TrackedObstacle &obs, const EgoMotionContext &ego) const
     {
+        double eff_speed_thresh = cfg_.dynamic_speed_thresh;
+        double eff_disp_thresh = cfg_.min_displacement_for_dynamic;
+        bool edge_drift_suppressed = false;
+
+        if (ego.valid)
+        {
+            const double dist = std::hypot(obs.x - ego.x, obs.y - ego.y);
+            const double abs_wz = std::abs(ego.yaw_rate);
+            eff_speed_thresh += cfg_.yaw_rate_speed_gain * abs_wz * dist;
+            eff_disp_thresh += cfg_.yaw_rate_disp_gain * abs_wz * dist;
+
+            if (cfg_.edge_gate_margin > 0.0 &&
+                dist >= (cfg_.max_range - cfg_.edge_gate_margin) &&
+                obs.age_frames <= cfg_.min_track_frames + 3)
+            {
+                const double ego_vel_diff = std::hypot(obs.vx - ego.vx, obs.vy - ego.vy);
+                if (ego_vel_diff <= cfg_.edge_ego_vel_tol)
+                {
+                    edge_drift_suppressed = true;
+                }
+            }
+        }
+
         const bool speed_ok =
-            obs.speed >= cfg_.dynamic_speed_thresh && obs.speed <= cfg_.max_plausible_speed;
+            obs.speed >= eff_speed_thresh && obs.speed <= cfg_.max_plausible_speed;
         double net_disp = 0.0;
         if (obs.pos_hist.size() >= 2)
         {
@@ -472,7 +513,7 @@ class ClusterTracker
             net_disp = std::hypot(last.x - first.x, last.y - first.y);
         }
 
-        if (speed_ok && net_disp >= cfg_.min_displacement_for_dynamic)
+        if (!edge_drift_suppressed && speed_ok && net_disp >= eff_disp_thresh)
         {
             obs.dynamic_votes = std::min(obs.dynamic_votes + 1, cfg_.min_track_frames + 4);
         }
@@ -481,7 +522,8 @@ class ClusterTracker
             obs.dynamic_votes -= 1;
         }
 
-        obs.is_dynamic = (obs.age_frames >= cfg_.min_track_frames) &&
+        obs.is_dynamic = !edge_drift_suppressed &&
+                         (obs.age_frames >= cfg_.min_track_frames) &&
                          (obs.dynamic_votes >= std::max(1, cfg_.min_track_frames - 1));
     }
 

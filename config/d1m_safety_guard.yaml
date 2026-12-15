@@ -37,6 +37,10 @@ intent_safety_guard:
       max_plausible_speed: 4.50
       min_displacement_for_dynamic: 0.15
       max_missed_frames: 4
+      yaw_rate_speed_gain: 0.14
+      yaw_rate_disp_gain: 0.08
+      edge_gate_margin: 0.80
+      edge_ego_vel_tol: 0.45
 
     # 4-intent Markov predictor (FORWARD, LEFT, RIGHT, STOP)
     predictor:
@@ -67,9 +71,12 @@ intent_safety_guard:
       robot_braking_decel: 1.0
       robot_response_delay: 0.35
       ttc_margin: 0.40
-      min_intent_prob: 0.15
+      min_intent_prob: 0.25
       min_closing_speed: 0.35
       head_on_ttc_thresh: 1.8
+      head_on_max_lateral_offset: 1.35
+      head_on_min_inward_speed: 0.25
+      head_on_min_opposing_cos: 0.45
       multi_crossing_count: 2
       crossing_horizon: 2.0
       imminent_crossing_ttc: 1.0
