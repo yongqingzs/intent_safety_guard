@@ -150,6 +150,8 @@ class SafetyGuardNode : public rclcpp::Node
             declare_parameter<double>("tracker.edge_gate_margin", tc.edge_gate_margin);
         tc.edge_ego_vel_tol =
             declare_parameter<double>("tracker.edge_ego_vel_tol", tc.edge_ego_vel_tol);
+        tc.max_odom_gap =
+            declare_parameter<double>("tracker.max_odom_gap", tc.max_odom_gap);
         tracker_.setConfig(tc);
 
         IntentPredictorConfig pc;
@@ -317,10 +319,28 @@ class SafetyGuardNode : public rclcpp::Node
         }
         robot_yaw_rate_ = wz;
 
-        if (!odom_buffer_.empty() && stamp_sec < odom_buffer_.back().stamp_sec)
+        const double max_gap = tracker_.config().max_odom_gap;
+        if (!odom_buffer_.empty())
         {
-            odom_buffer_.clear();
+            const double gap = stamp_sec - odom_buffer_.back().stamp_sec;
+            if (gap < 0.0)
+            {
+                odom_buffer_.clear();
+            }
+            else if ((max_gap > 0.0 && gap > max_gap) || odom_was_stale_)
+            {
+                pending_odom_gap_sec_ = std::max(
+                    pending_odom_gap_sec_,
+                    std::max(gap, max_gap > 0.0 ? (max_gap + 0.01) : 0.0));
+                odom_buffer_.clear();
+            }
         }
+        else if (odom_was_stale_ && max_gap > 0.0)
+        {
+            pending_odom_gap_sec_ = std::max(pending_odom_gap_sec_, max_gap + 0.01);
+        }
+        odom_was_stale_ = false;
+
         odom_buffer_.push_back(OdomSample{stamp_sec, robot_x_, robot_y_, robot_yaw_, robot_speed_, wz});
         while (odom_buffer_.size() > 64 ||
                (odom_buffer_.size() > 2 && (stamp_sec - odom_buffer_.front().stamp_sec) > 1.0))
@@ -334,25 +354,31 @@ class SafetyGuardNode : public rclcpp::Node
         has_odom_ = true;
     }
 
-    bool interpolateOdom(double query_stamp_sec, OdomSample &out) const
+    bool interpolateOdom(double query_stamp_sec, OdomSample &out, double &gap_sec) const
     {
+        gap_sec = 0.0;
         if (odom_buffer_.empty())
             return false;
         if (!std::isfinite(query_stamp_sec) || query_stamp_sec <= 0.0 || odom_buffer_.size() == 1)
         {
             out = odom_buffer_.back();
+            if (std::isfinite(query_stamp_sec) && query_stamp_sec > 0.0)
+                gap_sec = std::abs(query_stamp_sec - out.stamp_sec);
             return true;
         }
         if (query_stamp_sec <= odom_buffer_.front().stamp_sec)
         {
             out = odom_buffer_.front();
+            gap_sec = std::abs(query_stamp_sec - out.stamp_sec);
             return true;
         }
         if (query_stamp_sec >= odom_buffer_.back().stamp_sec)
         {
             out = odom_buffer_.back();
+            gap_sec = std::abs(query_stamp_sec - out.stamp_sec);
             return true;
         }
+        const double max_gap = tracker_.config().max_odom_gap;
         for (size_t i = 1; i < odom_buffer_.size(); ++i)
         {
             const auto &a = odom_buffer_[i - 1];
@@ -360,6 +386,12 @@ class SafetyGuardNode : public rclcpp::Node
             if (query_stamp_sec <= b.stamp_sec)
             {
                 const double span = b.stamp_sec - a.stamp_sec;
+                gap_sec = span;
+                if (max_gap > 0.0 && span > max_gap)
+                {
+                    out = ((query_stamp_sec - a.stamp_sec) <= (b.stamp_sec - query_stamp_sec)) ? a : b;
+                    return true;
+                }
                 const double alpha = (span > 1e-6) ? std::clamp((query_stamp_sec - a.stamp_sec) / span, 0.0, 1.0) : 0.0;
                 out.stamp_sec = query_stamp_sec;
                 out.x = a.x + alpha * (b.x - a.x);
@@ -446,6 +478,10 @@ class SafetyGuardNode : public rclcpp::Node
     {
         const double t_start = steadyNowSec();
         const bool odom_fresh = has_odom_ && ((t_start - last_odom_receive_) <= odom_timeout_);
+        if (!odom_fresh && has_odom_)
+        {
+            odom_was_stale_ = true;
+        }
 
         if (!odom_fresh && !allow_stationary_without_odom_)
         {
@@ -491,10 +527,11 @@ class SafetyGuardNode : public rclcpp::Node
         auto clusters = tracker_.clusterPoints(filtered_2d);
 
         OdomSample interp_odom{0.0, robot_x_, robot_y_, robot_yaw_, robot_speed_, robot_yaw_rate_};
+        double interp_gap_sec = 0.0;
         if (odom_fresh)
         {
             const double cloud_stamp_sec = rclcpp::Time(msg->header.stamp).seconds();
-            interpolateOdom(cloud_stamp_sec, interp_odom);
+            interpolateOdom(cloud_stamp_sec, interp_odom, interp_gap_sec);
         }
 
         const double eval_rx = use_world_frame ? interp_odom.x : 0.0;
@@ -520,6 +557,8 @@ class SafetyGuardNode : public rclcpp::Node
         ego.vx = eval_rspeed * std::cos(eval_ryaw);
         ego.vy = eval_rspeed * std::sin(eval_ryaw);
         ego.yaw_rate = eval_yaw_rate;
+        ego.odom_gap_sec = std::max(interp_gap_sec, pending_odom_gap_sec_);
+        pending_odom_gap_sec_ = 0.0;
         tracker_.update(clusters, dt, ego);
 
         auto all_tracks = tracker_.tracks();
@@ -864,6 +903,8 @@ class SafetyGuardNode : public rclcpp::Node
     RiskEvaluator evaluator_;
 
     bool has_odom_ = false;
+    bool odom_was_stale_ = false;
+    double pending_odom_gap_sec_ = 0.0;
     double last_odom_receive_ = -1.0;
     double robot_x_ = 0.0;
     double robot_y_ = 0.0;

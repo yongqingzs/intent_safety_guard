@@ -41,6 +41,7 @@ intent_safety_guard:
       yaw_rate_disp_gain: 0.08
       edge_gate_margin: 0.80
       edge_ego_vel_tol: 0.45
+      max_odom_gap: 0.35
 
     # 4-intent Markov predictor (FORWARD, LEFT, RIGHT, STOP)
     predictor:

@@ -619,6 +619,74 @@ void testParallelSafePassAndPerpendicularCrossing()
     }
 }
 
+void testOdomDropoutProtection()
+{
+    // 1. Static tracks + sudden ego.odom_gap_sec = 1.2 (with 1.65 m apparent shift)
+    //    must reset cleanly with 0 dynamic tracks and no false velocity spike.
+    {
+        ClusterTrackerConfig cfg;
+        cfg.max_odom_gap = 0.35;
+        cfg.min_track_frames = 3;
+        ClusterTracker tracker(cfg);
+
+        EgoMotionContext ego;
+        ego.valid = true;
+        ego.x = 0.0;
+        ego.y = 0.0;
+        ego.vx = 1.0;
+        ego.vy = 0.0;
+        ego.yaw_rate = 0.0;
+        ego.odom_gap_sec = 0.1;
+
+        for (int f = 0; f < 5; ++f)
+        {
+            tracker.update({makeCluster(3.0, 0.5), makeCluster(4.0, -0.8)}, 0.1, ego);
+        }
+        check(tracker.tracks().size() == 2, "two static tracks established before dropout");
+        check(tracker.dynamicTracks().empty(), "static tracks non-dynamic before dropout");
+
+        // Odom dropout: 1.2s gap + 1.65m apparent world shift
+        ego.odom_gap_sec = 1.2;
+        tracker.update({makeCluster(4.65, 0.5), makeCluster(5.65, -0.8)}, 0.1, ego);
+        check(tracker.dynamicTracks().empty(), "odom_gap_sec > max_odom_gap yields 0 dynamic tracks");
+        check(tracker.tracks().size() == 2, "fresh tracks seeded from current clusters after odom gap");
+        for (const auto &tr : tracker.tracks())
+        {
+            check(tr.age_frames == 1 && tr.speed == 0.0, "seeded track has age=1 and zero velocity");
+        }
+    }
+
+    // 2. Sudden dt = 1.2 resets cleanly, and subsequent normal dt = 0.1 frames resume tracking
+    //    a genuinely moving obstacle and classify it as dynamic.
+    {
+        ClusterTrackerConfig cfg;
+        cfg.max_odom_gap = 0.35;
+        cfg.min_track_frames = 3;
+        cfg.dynamic_speed_thresh = 0.30;
+        cfg.min_displacement_for_dynamic = 0.15;
+        ClusterTracker tracker(cfg);
+
+        for (int f = 0; f < 4; ++f)
+        {
+            tracker.update({makeCluster(4.0, 0.0)}, 0.1);
+        }
+        // Large dt gap with jump
+        tracker.update({makeCluster(5.5, 0.0)}, 1.2);
+        check(tracker.dynamicTracks().empty(), "dt > max_odom_gap yields 0 dynamic tracks");
+        check(tracker.tracks().size() == 1 && tracker.tracks()[0].age_frames == 1,
+              "dt gap seeds fresh track with age=1");
+
+        // Subsequent normal frames: obstacle genuinely moving at vx = -1.2 m/s
+        for (int f = 1; f <= 6; ++f)
+        {
+            tracker.update({makeCluster(5.5 - 1.2 * f * 0.1, 0.0)}, 0.1);
+        }
+        const auto dyn = tracker.dynamicTracks();
+        check(dyn.size() == 1, "genuinely moving obstacle classified as dynamic after dropout recovery");
+        check(dyn[0].vx < -0.7, "recovered dynamic track estimates negative vx accurately");
+    }
+}
+
 } // namespace
 
 int main()
@@ -638,6 +706,7 @@ int main()
         testClassAwareRiskEvaluator();
         testYawRateAdaptiveAndEdgeDriftSuppression();
         testParallelSafePassAndPerpendicularCrossing();
+        testOdomDropoutProtection();
         std::cout << g_checks << " intent_safety_guard checks passed\n";
         return 0;
     }

@@ -57,6 +57,7 @@ struct ClusterTrackerConfig
     double yaw_rate_disp_gain = 0.08;
     double edge_gate_margin = 0.80;
     double edge_ego_vel_tol = 0.45;
+    double max_odom_gap = 0.35;
 };
 
 struct EgoMotionContext
@@ -67,6 +68,7 @@ struct EgoMotionContext
     double vx = 0.0;
     double vy = 0.0;
     double yaw_rate = 0.0;
+    double odom_gap_sec = 0.0;
 };
 
 class ClusterTracker
@@ -253,6 +255,21 @@ class ClusterTracker
                 double dt,
                 const EgoMotionContext &ego = EgoMotionContext())
     {
+        // Guard against odom/cloud dropouts: reset stale tracks and seed fresh ones cleanly
+        // so large frame jumps do not create spurious dynamic velocities.
+        const bool dt_gap = std::isfinite(dt) && dt > cfg_.max_odom_gap;
+        const bool odom_gap =
+            ego.valid && std::isfinite(ego.odom_gap_sec) && ego.odom_gap_sec > cfg_.max_odom_gap;
+        if (cfg_.max_odom_gap > 0.0 && (dt_gap || odom_gap))
+        {
+            reset();
+            for (const auto &cl : clusters)
+            {
+                tracks_.push_back(spawnTrack(cl));
+            }
+            return;
+        }
+
         const double safe_dt = std::clamp(std::isfinite(dt) ? dt : 0.1, 0.01, 0.5);
 
         // 1. Predict all existing tracks forward via Constant-Velocity KF.
@@ -387,31 +404,7 @@ class ClusterTracker
         {
             if (cluster_matched[ci])
                 continue;
-            const auto &cl = clusters[ci];
-            InternalTrack tr;
-            tr.state << cl.cx, cl.cy, 0.0, 0.0;
-            tr.cov = Eigen::Matrix4d::Zero();
-            tr.cov(0, 0) = 0.10;
-            tr.cov(1, 1) = 0.10;
-            tr.cov(2, 2) = 1.50;
-            tr.cov(3, 3) = 1.50;
-
-            tr.obs.id = next_id_++;
-            tr.obs.x = cl.cx;
-            tr.obs.y = cl.cy;
-            tr.obs.vx = 0.0;
-            tr.obs.vy = 0.0;
-            tr.obs.speed = 0.0;
-            tr.obs.size_x = cl.size_x;
-            tr.obs.size_y = cl.size_y;
-            tr.obs.radius = cl.radius;
-            tr.obs.age_frames = 1;
-            tr.obs.missed_frames = 0;
-            tr.obs.dynamic_votes = 0;
-            tr.obs.is_dynamic = false;
-            appendHistory(tr.obs);
-
-            tracks_.push_back(std::move(tr));
+            tracks_.push_back(spawnTrack(clusters[ci]));
         }
     }
 
@@ -461,6 +454,33 @@ class ClusterTracker
         Eigen::Matrix4d cov = Eigen::Matrix4d::Identity();
         TrackedObstacle obs;
     };
+
+    InternalTrack spawnTrack(const Cluster2D &cl)
+    {
+        InternalTrack tr;
+        tr.state << cl.cx, cl.cy, 0.0, 0.0;
+        tr.cov = Eigen::Matrix4d::Zero();
+        tr.cov(0, 0) = 0.10;
+        tr.cov(1, 1) = 0.10;
+        tr.cov(2, 2) = 1.50;
+        tr.cov(3, 3) = 1.50;
+
+        tr.obs.id = next_id_++;
+        tr.obs.x = cl.cx;
+        tr.obs.y = cl.cy;
+        tr.obs.vx = 0.0;
+        tr.obs.vy = 0.0;
+        tr.obs.speed = 0.0;
+        tr.obs.size_x = cl.size_x;
+        tr.obs.size_y = cl.size_y;
+        tr.obs.radius = cl.radius;
+        tr.obs.age_frames = 1;
+        tr.obs.missed_frames = 0;
+        tr.obs.dynamic_votes = 0;
+        tr.obs.is_dynamic = false;
+        appendHistory(tr.obs);
+        return tr;
+    }
 
     static int64_t packKey(int32_t gx, int32_t gy)
     {
