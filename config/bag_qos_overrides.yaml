@@ -1,0 +1,30 @@
+/lidar/airy:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: volatile
+  avoid_ros_namespace_conventions: false
+/odometry_horizon:
+  history: keep_last
+  depth: 10
+  reliability: best_effort
+  durability: volatile
+  avoid_ros_namespace_conventions: false
+/local_path:
+  history: keep_last
+  depth: 10
+  reliability: reliable
+  durability: volatile
+  avoid_ros_namespace_conventions: false
+/tf:
+  history: keep_last
+  depth: 100
+  reliability: reliable
+  durability: volatile
+  avoid_ros_namespace_conventions: false
+/tf_static:
+  history: keep_last
+  depth: 10
+  reliability: reliable
+  durability: transient_local
+  avoid_ros_namespace_conventions: false

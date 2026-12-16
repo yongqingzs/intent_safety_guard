@@ -13,11 +13,13 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/color_rgba.hpp>
 #include <vision_msgs/msg/detection2_d_array.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <deque>
@@ -73,6 +75,54 @@ std::string formatDouble(double v, int precision = 3)
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(precision) << v;
     return oss.str();
+}
+
+std_msgs::msg::ColorRGBA intentColor(IntentType intent, float alpha)
+{
+    std_msgs::msg::ColorRGBA color;
+    color.a = alpha;
+    switch (intent)
+    {
+        case IntentType::FORWARD:
+            color.r = 1.0f;
+            color.g = 0.2f;
+            color.b = 0.2f;
+            break;
+        case IntentType::LEFT:
+            color.r = 0.2f;
+            color.g = 1.0f;
+            color.b = 0.2f;
+            break;
+        case IntentType::RIGHT:
+            color.r = 0.2f;
+            color.g = 0.5f;
+            color.b = 1.0f;
+            break;
+        case IntentType::STOP:
+            color.r = 0.8f;
+            color.g = 0.8f;
+            color.b = 0.2f;
+            break;
+    }
+    return color;
+}
+
+std::vector<geometry_msgs::msg::Point> circlePoints(double radius)
+{
+    constexpr int segments = 32;
+    constexpr double full_turn = 6.283185307179586;
+    std::vector<geometry_msgs::msg::Point> points;
+    points.reserve(segments + 1);
+    for (int i = 0; i < segments; ++i)
+    {
+        const double angle = full_turn * i / segments;
+        geometry_msgs::msg::Point point;
+        point.x = radius * std::cos(angle);
+        point.y = radius * std::sin(angle);
+        points.push_back(point);
+    }
+    points.push_back(points.front());
+    return points;
 }
 
 } // namespace
@@ -648,7 +698,7 @@ class SafetyGuardNode : public rclcpp::Node
             const std::string marker_frame =
                 use_world_frame ? (odom_frame_id_.empty() ? "odom" : odom_frame_id_)
                                 : (msg->header.frame_id.empty() ? default_marker_frame_ : msg->header.frame_id);
-            publishMarkers(marker_frame, all_tracks, predictions, decision);
+            publishMarkers(marker_frame, eval_rx, eval_ry, all_tracks, predictions, decision);
         }
     }
 
@@ -698,6 +748,7 @@ class SafetyGuardNode : public rclcpp::Node
     }
 
     void publishMarkers(const std::string &frame_id,
+                        double ego_x, double ego_y,
                         const std::vector<TrackedObstacle> &tracks,
                         const std::vector<ObstaclePrediction> &predictions,
                         const SafetyDecision &decision)
@@ -829,6 +880,32 @@ class SafetyGuardNode : public rclcpp::Node
 
         for (const auto &pred : predictions)
         {
+            if (pred.is_dynamic)
+            {
+                visualization_msgs::msg::Marker label;
+                label.header = clear_marker.header;
+                label.ns = "intent_probabilities";
+                label.id = id++;
+                label.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+                label.action = visualization_msgs::msg::Marker::ADD;
+                label.pose.position.x = pred.x;
+                label.pose.position.y = pred.y;
+                label.pose.position.z = pred.semantic_class == SemanticClass::UNKNOWN ? 1.35 : 1.65;
+                label.pose.orientation.w = 1.0;
+                label.scale.z = 0.22;
+                label.color.r = 1.0f;
+                label.color.g = 1.0f;
+                label.color.b = 1.0f;
+                label.color.a = 0.95f;
+                const auto &probs = pred.intent_probs;
+                label.text = "ID#" + std::to_string(pred.track_id) +
+                             " F:" + formatDouble(probs[static_cast<int>(IntentType::FORWARD)], 2) +
+                             " L:" + formatDouble(probs[static_cast<int>(IntentType::LEFT)], 2) +
+                             " R:" + formatDouble(probs[static_cast<int>(IntentType::RIGHT)], 2) +
+                             " S:" + formatDouble(probs[static_cast<int>(IntentType::STOP)], 2);
+                arr.markers.push_back(label);
+            }
+
             for (const auto &traj : pred.trajectories)
             {
                 if (traj.probability < 0.10 || traj.steps.size() < 2)
@@ -841,31 +918,9 @@ class SafetyGuardNode : public rclcpp::Node
                 line.id = id++;
                 line.type = visualization_msgs::msg::Marker::LINE_STRIP;
                 line.action = visualization_msgs::msg::Marker::ADD;
+                line.pose.orientation.w = 1.0;
                 line.scale.x = 0.04;
-                line.color.a = static_cast<float>(std::clamp(traj.probability, 0.2, 1.0));
-                switch (traj.intent)
-                {
-                    case IntentType::FORWARD:
-                        line.color.r = 1.0f;
-                        line.color.g = 0.2f;
-                        line.color.b = 0.2f;
-                        break;
-                    case IntentType::LEFT:
-                        line.color.r = 0.2f;
-                        line.color.g = 1.0f;
-                        line.color.b = 0.2f;
-                        break;
-                    case IntentType::RIGHT:
-                        line.color.r = 0.2f;
-                        line.color.g = 0.5f;
-                        line.color.b = 1.0f;
-                        break;
-                    case IntentType::STOP:
-                        line.color.r = 0.8f;
-                        line.color.g = 0.8f;
-                        line.color.b = 0.2f;
-                        break;
-                }
+                line.color = intentColor(traj.intent, static_cast<float>(std::clamp(traj.probability, 0.2, 1.0)));
                 for (const auto &step : traj.steps)
                 {
                     geometry_msgs::msg::Point p;
@@ -875,8 +930,78 @@ class SafetyGuardNode : public rclcpp::Node
                     line.points.push_back(p);
                 }
                 arr.markers.push_back(line);
+
+                if (traj.probability < 0.15)
+                    continue;
+
+                const size_t last = traj.steps.size() - 1;
+                const std::array<size_t, 3> horizon_indices{last / 3, 2 * last / 3, last};
+                size_t previous_index = traj.steps.size();
+                for (const size_t index : horizon_indices)
+                {
+                    if (index == previous_index)
+                        continue;
+                    previous_index = index;
+                    const auto &step = traj.steps[index];
+
+                    visualization_msgs::msg::Marker ring;
+                    ring.header = clear_marker.header;
+                    ring.ns = "intent_uncertainty";
+                    ring.id = id++;
+                    ring.type = visualization_msgs::msg::Marker::LINE_STRIP;
+                    ring.action = visualization_msgs::msg::Marker::ADD;
+                    ring.pose.position.x = step.x;
+                    ring.pose.position.y = step.y;
+                    ring.pose.position.z = 0.25;
+                    ring.pose.orientation.w = 1.0;
+                    ring.scale.x = 0.025;
+                    ring.color = intentColor(traj.intent, 0.45f);
+                    ring.points = circlePoints(step.radius);
+                    arr.markers.push_back(std::move(ring));
+                }
             }
         }
+
+        visualization_msgs::msg::Marker status;
+        status.header = clear_marker.header;
+        status.ns = "safety_status";
+        status.id = id++;
+        status.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+        status.action = visualization_msgs::msg::Marker::ADD;
+        status.pose.position.x = ego_x;
+        status.pose.position.y = ego_y;
+        status.pose.position.z = 2.2;
+        status.pose.orientation.w = 1.0;
+        status.scale.z = 0.35;
+        status.color.r = decision.should_stop ? 1.0f : 0.2f;
+        status.color.g = decision.should_stop ? 0.2f : 1.0f;
+        status.color.b = 0.2f;
+        status.color.a = 1.0f;
+        const std::string dynamic_count = " dyn=" + std::to_string(decision.dynamic_count);
+        if (decision.should_stop)
+        {
+            const std::string ttc =
+                std::isfinite(decision.min_ttc) ? formatDouble(decision.min_ttc, 2) + "s" : "inf";
+            status.text = "HOLD [" + decision.reason + "] TTC=" + ttc + dynamic_count;
+        }
+        else
+        {
+            status.text = "CLEAR" + dynamic_count;
+        }
+        arr.markers.push_back(status);
+
+        visualization_msgs::msg::Marker ego_ring;
+        ego_ring.header = status.header;
+        ego_ring.ns = status.ns;
+        ego_ring.id = id++;
+        ego_ring.type = visualization_msgs::msg::Marker::LINE_STRIP;
+        ego_ring.action = visualization_msgs::msg::Marker::ADD;
+        ego_ring.pose = status.pose;
+        ego_ring.pose.position.z = 0.1;
+        ego_ring.scale.x = 0.05;
+        ego_ring.color = status.color;
+        ego_ring.points = circlePoints(0.35);
+        arr.markers.push_back(std::move(ego_ring));
 
         pub_markers_->publish(arr);
     }

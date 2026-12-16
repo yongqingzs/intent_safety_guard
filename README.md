@@ -37,7 +37,7 @@ Standalone ROS 2 Jazzy (C++17) dynamic-obstacle intent prediction and safety fal
 ### Publications
 - `/intent_safety_guard/stop_request` (`std_msgs/msg/Bool`)
 - `/intent_safety_guard/status` (`diagnostic_msgs/msg/DiagnosticArray`) — includes `semantic_enabled`, `semantic_active`, `semantic_matched_count`, `person_count`, `vehicle_count`
-- `/intent_safety_guard/markers` (`visualization_msgs/msg/MarkerArray`) — color-coded by semantic class with text labels
+- `/intent_safety_guard/markers` (`visualization_msgs/msg/MarkerArray`) — tracks, intent predictions, and ego safety status
 
 ## Usage
 
@@ -46,6 +46,39 @@ colcon build --packages-select intent_safety_guard
 source install/setup.bash
 ros2 launch intent_safety_guard intent_safety_guard.launch.py
 ```
+
+### RViz2 Bag Replay
+
+After sourcing the workspace in both terminals, launch the guard and RViz2 with simulated time in one terminal.
+
+```bash
+ros2 launch intent_safety_guard intent_safety_guard.launch.py use_sim_time:=true rviz:=true
+```
+
+Replay the bag with a published clock in the other terminal.
+
+```bash
+ros2 bag play <bag> --clock
+```
+
+For NX-B bags recorded with `avoid_ros_namespace_conventions: true`, pass the bundled QoS override file:
+
+```bash
+ros2 bag play <bag> --clock --qos-profile-overrides-path \
+  "$(ros2 pkg prefix intent_safety_guard)/share/intent_safety_guard/config/bag_qos_overrides.yaml"
+```
+
+The preset uses `horizon` as the fixed frame and displays the LiDAR cloud, local path, odometry, and guard markers. Topics in other frames need a TF transform to `horizon` during replay.
+
+| Marker namespace | Display and colors |
+| --- | --- |
+| `tracked_obstacles` | Cylinders. PERSON is magenta, VEHICLE is cyan, ANIMAL is orange, and STATIC_OBJECT is gray. Unknown static tracks are light blue. Unknown dynamic tracks are orange in CLEAR and red in HOLD. |
+| `semantic_labels` | White text with semantic class and confidence. |
+| `velocities` | Yellow velocity arrows. |
+| `intent_trajectories` | FORWARD is red, LEFT is green, RIGHT is blue, and STOP is yellow. |
+| `intent_probabilities` | White text with the dynamic track ID and the four intent probabilities (F, L, R, S). |
+| `intent_uncertainty` | Translucent rings in the trajectory colors at representative horizon steps for intents with probability of at least 0.15. |
+| `safety_status` | Ego status text and ground ring. HOLD is red and shows the reason, TTC, and dynamic count. CLEAR is green and shows the dynamic count. |
 
 ### Unit Tests
 

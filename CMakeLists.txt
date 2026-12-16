@@ -1,10 +1,6 @@
 cmake_minimum_required(VERSION 3.8)
 project(intent_safety_guard)
 
-if(POLICY CMP0144)
-  cmake_policy(SET CMP0144 NEW)
-endif()
-
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 17)
 endif()
@@ -24,7 +20,6 @@ find_package(geometry_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(vision_msgs REQUIRED)
-find_package(pcl_conversions REQUIRED)
 find_package(Eigen3 REQUIRED)
 
 add_library(${PROJECT_NAME}_core INTERFACE)
@@ -45,7 +40,6 @@ ament_target_dependencies(safety_guard_node
   diagnostic_msgs
   visualization_msgs
   vision_msgs
-  pcl_conversions
 )
 
 install(TARGETS safety_guard_node
@@ -56,7 +50,7 @@ install(DIRECTORY include/
   DESTINATION include
 )
 
-install(DIRECTORY config launch
+install(DIRECTORY config launch rviz
   DESTINATION share/${PROJECT_NAME}
 )
 
