@@ -70,7 +70,7 @@ Visualization Manager:
   Enabled: true
   Global Options:
     Background Color: 36; 36; 36
-    Fixed Frame: horizon
+    Fixed Frame: world
     Frame Rate: 30
   Name: root
   Tools:
@@ -89,6 +89,6 @@ Visualization Manager:
         Z: 0
       Name: Current View
       Pitch: 0.85
-      Target Frame: <Fixed Frame>
+      Target Frame: body_imu
       Yaw: 0.8
     Saved: ~

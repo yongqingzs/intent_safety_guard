@@ -27,6 +27,11 @@ def generate_launch_description():
         default_value="false",
         description="Launch RViz2 with the intent safety guard preset.",
     )
+    bag_tf_arg = DeclareLaunchArgument(
+        "bag_tf",
+        default_value="false",
+        description="Publish fallback static TFs (body_imu->d1m_base, body_imu->horizon) for bag replay.",
+    )
 
     use_sim_time = LaunchConfiguration("use_sim_time")
     guard_node = Node(
@@ -43,5 +48,30 @@ def generate_launch_description():
         parameters=[{"use_sim_time": use_sim_time}],
         condition=IfCondition(LaunchConfiguration("rviz")),
     )
+    bag_tf_base_node = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="bag_tf_body_to_d1m_base",
+        arguments=["--x", "0", "--y", "0", "--z", "0", "--roll", "0", "--pitch", "0", "--yaw", "0",
+                   "--frame-id", "body_imu", "--child-frame-id", "d1m_base"],
+        condition=IfCondition(LaunchConfiguration("bag_tf")),
+    )
+    bag_tf_horizon_node = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="bag_tf_body_to_horizon",
+        arguments=["--x", "0", "--y", "0", "--z", "0", "--roll", "0", "--pitch", "0", "--yaw", "0",
+                   "--frame-id", "body_imu", "--child-frame-id", "horizon"],
+        condition=IfCondition(LaunchConfiguration("bag_tf")),
+    )
 
-    return LaunchDescription([config_arg, use_sim_time_arg, rviz_arg, guard_node, rviz_node])
+    return LaunchDescription([
+        config_arg,
+        use_sim_time_arg,
+        rviz_arg,
+        bag_tf_arg,
+        guard_node,
+        rviz_node,
+        bag_tf_base_node,
+        bag_tf_horizon_node,
+    ])
