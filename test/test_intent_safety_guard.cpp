@@ -3,6 +3,7 @@
 #include "intent_safety_guard/risk_evaluator.hpp"
 #include "intent_safety_guard/semantic_fuser.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -581,6 +582,93 @@ void testYawRateAdaptiveAndEdgeDriftSuppression()
     }
 }
 
+void testWallCropSlipSuppression()
+{
+    ClusterTrackerConfig cfg;
+    ClusterTracker baseline(cfg);
+    cfg.max_size_change_for_dynamic = 0.55;
+    ClusterTracker tracker(cfg);
+
+    bool baseline_dynamic = false;
+    for (int frame = 0; frame < 10; ++frame)
+    {
+        const int clipped_frames = std::clamp(frame - 2, 0, 4);
+        auto wall = makeCluster(-2.0, 0.09 * clipped_frames);
+        wall.size_x = 0.1;
+        wall.size_y = 1.59 - 0.12 * clipped_frames;
+        tracker.update({wall}, 0.1);
+        baseline.update({wall}, 0.1);
+        baseline_dynamic |= !baseline.dynamicTracks().empty();
+        const auto tracks = tracker.tracks();
+        check(tracks.size() == 1 && tracks[0].id == 1 && !tracks[0].is_dynamic &&
+                  tracks[0].dynamic_votes == 0 && tracks[0].speed < 0.01,
+              "clipping one end of a wall does not create motion evidence");
+    }
+    check(baseline_dynamic, "the same wall falsely accumulates dynamic votes with the gate disabled");
+
+    auto wall = makeCluster(-2.0, 0.65);
+    wall.size_x = 0.1;
+    wall.size_y = 0.48;
+    tracker.update({wall}, 0.1);
+    check(tracker.tracks().front().pos_hist.size() == 1,
+          "abrupt size change re-anchors displacement history");
+}
+
+void testPostRotationSuppression()
+{
+    ClusterTrackerConfig cfg;
+    cfg.yaw_rate_speed_gain = 0.18;
+    cfg.yaw_rate_disp_gain = 0.14;
+    ClusterTracker baseline(cfg);
+    cfg.yaw_rate_decay_sec = 0.50;
+    ClusterTracker tracker(cfg);
+    EgoMotionContext ego;
+    ego.valid = true;
+
+    bool baseline_dynamic = false;
+    for (int frame = 0; frame < 13; ++frame)
+    {
+        ego.yaw_rate = frame < 6 ? -1.5 : 0.0;
+        const auto cluster = makeCluster(3.0, 0.075 * std::min(frame, 5));
+        tracker.update({cluster}, 0.1, ego);
+        baseline.update({cluster}, 0.1, ego);
+        if (frame >= 6)
+            baseline_dynamic |= !baseline.dynamicTracks().empty();
+        check(tracker.dynamicTracks().empty(), "yaw decay blocks residual velocity votes after rotation");
+    }
+    check(baseline_dynamic, "residual speed creates a false dynamic track with yaw decay disabled");
+    for (int frame = 1; frame <= 6; ++frame)
+        tracker.update({makeCluster(3.0, 0.375 + 0.12 * frame)}, 0.1, ego);
+    check(tracker.dynamicTracks().size() == 1, "normal motion is detected after yaw decay");
+}
+
+void testSizeChangeDuringEgoTranslation()
+{
+    ClusterTrackerConfig cfg;
+    cfg.max_size_change_for_dynamic = 0.55;
+    cfg.size_change_ego_speed_gain = 3.0;
+    cfg.size_change_prediction_tolerance = 0.24;
+    ClusterTracker tracker(cfg);
+    EgoMotionContext ego;
+    ego.valid = true;
+    ego.vx = 1.2;
+
+    for (int frame = 0; frame < 8; ++frame)
+    {
+        tracker.update({makeCluster(3.0, 0.10 * frame), makeCluster(5.0, 0.0)}, 0.1, ego);
+    }
+    check(tracker.dynamicTracks().size() == 1, "target motion confirmed during ego translation");
+    auto target = makeCluster(3.0, 0.8);
+    target.size_x += 0.20;
+    auto clipped = makeCluster(5.0, 0.20);
+    clipped.size_y += 0.20;
+    tracker.update({target, clipped}, 0.1, ego);
+    const auto tracks = tracker.tracks();
+    check(tracks.size() == 2 && tracks[0].is_dynamic && tracks[1].speed < 0.01 &&
+              tracks[1].pos_hist.size() == 1,
+          "ego translation tightens the size gate while preserving confirmed consistent motion");
+}
+
 void testParallelSafePassAndPerpendicularCrossing()
 {
     IntentPredictor predictor;
@@ -705,6 +793,9 @@ int main()
         testClassAwarePredictor();
         testClassAwareRiskEvaluator();
         testYawRateAdaptiveAndEdgeDriftSuppression();
+        testWallCropSlipSuppression();
+        testPostRotationSuppression();
+        testSizeChangeDuringEgoTranslation();
         testParallelSafePassAndPerpendicularCrossing();
         testOdomDropoutProtection();
         std::cout << g_checks << " intent_safety_guard checks passed\n";

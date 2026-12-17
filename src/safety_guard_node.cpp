@@ -192,6 +192,14 @@ class SafetyGuardNode : public rclcpp::Node
         tc.min_displacement_for_dynamic =
             declare_parameter<double>("tracker.min_displacement_for_dynamic", tc.min_displacement_for_dynamic);
         tc.max_missed_frames = declare_parameter<int>("tracker.max_missed_frames", tc.max_missed_frames);
+        tc.max_size_change_for_dynamic = declare_parameter<double>(
+            "tracker.max_size_change_for_dynamic", tc.max_size_change_for_dynamic);
+        tc.size_change_ego_speed_gain = declare_parameter<double>(
+            "tracker.size_change_ego_speed_gain", tc.size_change_ego_speed_gain);
+        tc.size_change_prediction_tolerance = declare_parameter<double>(
+            "tracker.size_change_prediction_tolerance", tc.size_change_prediction_tolerance);
+        tc.yaw_rate_decay_sec =
+            declare_parameter<double>("tracker.yaw_rate_decay_sec", tc.yaw_rate_decay_sec);
         tc.yaw_rate_speed_gain =
             declare_parameter<double>("tracker.yaw_rate_speed_gain", tc.yaw_rate_speed_gain);
         tc.yaw_rate_disp_gain =

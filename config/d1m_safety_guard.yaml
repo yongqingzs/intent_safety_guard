@@ -37,8 +37,12 @@ intent_safety_guard:
       max_plausible_speed: 4.50
       min_displacement_for_dynamic: 0.15
       max_missed_frames: 4
-      yaw_rate_speed_gain: 0.14
-      yaw_rate_disp_gain: 0.08
+      max_size_change_for_dynamic: 0.55  # m per matched frame, 0 disables
+      size_change_ego_speed_gain: 3.0  # s/m, tighten the size gate during ego translation
+      size_change_prediction_tolerance: 0.24  # m, for tracks with confirmed motion
+      yaw_rate_decay_sec: 0.50  # seconds for a yaw-rate peak to decay to zero
+      yaw_rate_speed_gain: 0.18
+      yaw_rate_disp_gain: 0.14
       edge_gate_margin: 0.80
       edge_ego_vel_tol: 0.45
       max_odom_gap: 0.35

@@ -58,6 +58,12 @@ struct ClusterTrackerConfig
     double edge_gate_margin = 0.80;
     double edge_ego_vel_tol = 0.45;
     double max_odom_gap = 0.35;
+
+    // Zero disables the size-change gate and yaw-rate memory for existing configurations.
+    double max_size_change_for_dynamic = 0.0;
+    double size_change_ego_speed_gain = 0.0;
+    double size_change_prediction_tolerance = 0.0;
+    double yaw_rate_decay_sec = 0.0;
 };
 
 struct EgoMotionContext
@@ -86,6 +92,8 @@ class ClusterTracker
     {
         tracks_.clear();
         next_id_ = 1;
+        effective_abs_wz_ = 0.0;
+        yaw_rate_decay_per_sec_ = 0.0;
     }
 
     // Filter 3D points (assumed in body/sensor frame) to 2D ROI points excluding ego box.
@@ -271,6 +279,7 @@ class ClusterTracker
         }
 
         const double safe_dt = std::clamp(std::isfinite(dt) ? dt : 0.1, 0.01, 0.5);
+        updateEffectiveYawRate(ego, safe_dt);
 
         // 1. Predict all existing tracks forward via Constant-Velocity KF.
         Eigen::Matrix4d F = Eigen::Matrix4d::Identity();
@@ -346,15 +355,32 @@ class ClusterTracker
 
             auto &tr = tracks_[cand.track_idx];
             const auto &cl = clusters[cand.cluster_idx];
+            const bool crop_slip = isCropSlip(tr, cl, ego);
+            tr.last_cluster = cl;
 
-            // KF measurement update
-            Eigen::Vector2d z(cl.cx, cl.cy);
-            Eigen::Vector2d y = z - H * tr.state;
-            Eigen::Matrix2d S = H * tr.cov * H.transpose() + R;
-            Eigen::Matrix<double, 4, 2> K = tr.cov * H.transpose() * S.inverse();
-            tr.state = tr.state + K * y;
-            Eigen::Matrix4d I = Eigen::Matrix4d::Identity();
-            tr.cov = (I - K * H) * tr.cov;
+            const Eigen::Vector2d z(cl.cx, cl.cy);
+            const Eigen::Vector2d innovation = z - H * tr.state;
+            const Eigen::Matrix2d S = H * tr.cov * H.transpose() + R;
+            const Eigen::Matrix<double, 4, 2> K = tr.cov * H.transpose() * S.inverse();
+            tr.cov = (Eigen::Matrix4d::Identity() - K * H) * tr.cov;
+            if (crop_slip)
+            {
+                // Re-anchor on the visible fragment and discard contaminated motion history.
+                tr.state.head<2>() = z;
+                tr.state.tail<2>().setZero();
+                // Treat the new centroid and the retained velocity uncertainty as independent.
+                tr.cov.topLeftCorner<2, 2>() = R;
+                tr.cov.topRightCorner<2, 2>().setZero();
+                tr.cov.bottomLeftCorner<2, 2>().setZero();
+                tr.obs.pos_hist.clear();
+                tr.obs.vel_hist.clear();
+                tr.obs.dynamic_votes = 0;
+                tr.obs.is_dynamic = false;
+            }
+            else
+            {
+                tr.state += K * innovation;
+            }
 
             // Clamp implausible velocity spikes
             const double spd = std::hypot(tr.state(2), tr.state(3));
@@ -377,7 +403,8 @@ class ClusterTracker
             tr.obs.missed_frames = 0;
 
             appendHistory(tr.obs);
-            updateDynamicVote(tr.obs, ego);
+            if (!crop_slip)
+                updateDynamicVote(tr.obs, ego);
         }
 
         // 3. Handle unmatched existing tracks
@@ -453,7 +480,55 @@ class ClusterTracker
         Eigen::Vector4d state = Eigen::Vector4d::Zero();
         Eigen::Matrix4d cov = Eigen::Matrix4d::Identity();
         TrackedObstacle obs;
+        Cluster2D last_cluster;
     };
+
+    bool isCropSlip(const InternalTrack &tr, const Cluster2D &current,
+                    const EgoMotionContext &ego) const
+    {
+        const double max_change = cfg_.max_size_change_for_dynamic;
+        if (max_change <= 0.0)
+            return false;
+
+        const auto &prev = tr.last_cluster;
+        const double size_change = std::max(std::abs(current.size_x - prev.size_x),
+                                            std::abs(current.size_y - prev.size_y));
+        if (size_change > max_change)
+            return true;
+
+        // Faster ego translation changes the visible portion of nearby structures more quickly.
+        const double ego_speed = ego.valid ? std::hypot(ego.vx, ego.vy) : 0.0;
+        const double limit = max_change / (1.0 + std::max(0.0, cfg_.size_change_ego_speed_gain) * ego_speed);
+        const double extent = std::max({prev.size_x, prev.size_y, current.size_x, current.size_y});
+        const double shift = std::hypot(current.cx - prev.cx, current.cy - prev.cy);
+        // A single clipped edge shifts a uniformly sampled centroid by half the extent change.
+        const bool clipped_edge = extent >= 0.75 * cfg_.max_cluster_size &&
+                                  size_change >= 0.2 * limit &&
+                                  shift >= 0.2 * size_change && shift <= 1.25 * size_change;
+        // Apply the tighter threshold to motion that does not agree with a confirmed track.
+        const double prediction_error = std::hypot(current.cx - tr.state(0), current.cy - tr.state(1));
+        const bool consistent_motion = tr.obs.is_dynamic &&
+            prediction_error < cfg_.size_change_prediction_tolerance;
+        return clipped_edge || (size_change > limit && !consistent_motion);
+    }
+
+    void updateEffectiveYawRate(const EgoMotionContext &ego, double dt)
+    {
+        const double abs_wz = ego.valid && std::isfinite(ego.yaw_rate) ? std::abs(ego.yaw_rate) : 0.0;
+        if (!ego.valid || cfg_.yaw_rate_decay_sec <= 0.0)
+        {
+            effective_abs_wz_ = abs_wz;
+            yaw_rate_decay_per_sec_ = 0.0;
+            return;
+        }
+
+        effective_abs_wz_ = std::max(0.0, effective_abs_wz_ - yaw_rate_decay_per_sec_ * dt);
+        if (abs_wz >= effective_abs_wz_)
+        {
+            effective_abs_wz_ = abs_wz;
+            yaw_rate_decay_per_sec_ = abs_wz / cfg_.yaw_rate_decay_sec;
+        }
+    }
 
     InternalTrack spawnTrack(const Cluster2D &cl)
     {
@@ -478,6 +553,7 @@ class ClusterTracker
         tr.obs.missed_frames = 0;
         tr.obs.dynamic_votes = 0;
         tr.obs.is_dynamic = false;
+        tr.last_cluster = cl;
         appendHistory(tr.obs);
         return tr;
     }
@@ -507,9 +583,8 @@ class ClusterTracker
         if (ego.valid)
         {
             const double dist = std::hypot(obs.x - ego.x, obs.y - ego.y);
-            const double abs_wz = std::abs(ego.yaw_rate);
-            eff_speed_thresh += cfg_.yaw_rate_speed_gain * abs_wz * dist;
-            eff_disp_thresh += cfg_.yaw_rate_disp_gain * abs_wz * dist;
+            eff_speed_thresh += cfg_.yaw_rate_speed_gain * effective_abs_wz_ * dist;
+            eff_disp_thresh += cfg_.yaw_rate_disp_gain * effective_abs_wz_ * dist;
 
             if (cfg_.edge_gate_margin > 0.0 &&
                 dist >= (cfg_.max_range - cfg_.edge_gate_margin) &&
@@ -550,6 +625,8 @@ class ClusterTracker
     ClusterTrackerConfig cfg_;
     std::vector<InternalTrack> tracks_;
     uint64_t next_id_ = 1;
+    double effective_abs_wz_ = 0.0;
+    double yaw_rate_decay_per_sec_ = 0.0;
 };
 
 } // namespace intent_safety_guard
