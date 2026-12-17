@@ -46,6 +46,13 @@ intent_safety_guard:
       edge_gate_margin: 0.80
       edge_ego_vel_tol: 0.45
       max_odom_gap: 0.35
+      point_vote_enabled: true
+      point_vote_frame_gap: 3
+      point_vote_vel_thresh: 0.25
+      point_vote_ratio_thresh: 0.75
+      point_vote_min_valid_points: 4
+      point_vote_min_median_speed: 0.25
+      point_vote_bidirectional: true
 
     # 4-intent Markov predictor (FORWARD, LEFT, RIGHT, STOP)
     predictor:

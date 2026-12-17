@@ -210,6 +210,20 @@ class SafetyGuardNode : public rclcpp::Node
             declare_parameter<double>("tracker.edge_ego_vel_tol", tc.edge_ego_vel_tol);
         tc.max_odom_gap =
             declare_parameter<double>("tracker.max_odom_gap", tc.max_odom_gap);
+        tc.point_vote_enabled =
+            declare_parameter<bool>("tracker.point_vote_enabled", tc.point_vote_enabled);
+        tc.point_vote_bidirectional =
+            declare_parameter<bool>("tracker.point_vote_bidirectional", tc.point_vote_bidirectional);
+        tc.point_vote_frame_gap =
+            declare_parameter<int>("tracker.point_vote_frame_gap", tc.point_vote_frame_gap);
+        tc.point_vote_vel_thresh =
+            declare_parameter<double>("tracker.point_vote_vel_thresh", tc.point_vote_vel_thresh);
+        tc.point_vote_ratio_thresh =
+            declare_parameter<double>("tracker.point_vote_ratio_thresh", tc.point_vote_ratio_thresh);
+        tc.point_vote_min_valid_points =
+            declare_parameter<int>("tracker.point_vote_min_valid_points", tc.point_vote_min_valid_points);
+        tc.point_vote_min_median_speed =
+            declare_parameter<double>("tracker.point_vote_min_median_speed", tc.point_vote_min_median_speed);
         tracker_.setConfig(tc);
 
         IntentPredictorConfig pc;

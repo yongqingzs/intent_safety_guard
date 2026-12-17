@@ -33,6 +33,7 @@ struct Cluster2D
     double size_y = 0.0;
     double radius = 0.0;
     int point_count = 0;
+    std::vector<Point2D> points;
 };
 
 enum class IntentType : int

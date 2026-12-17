@@ -97,6 +97,40 @@ void testFilteringAndClustering()
     check(std::abs(clusters[0].cy - 0.515) < 0.2, "cluster centroid y accurate");
 }
 
+void testWorldClusterGeometry()
+{
+    ClusterTrackerConfig cfg;
+    cfg.cluster_min_points = 3;
+    ClusterTracker tracker(cfg);
+    const auto clusters = tracker.clusterPoints({{2.0, 1.0}, {2.2, 1.0}, {2.2, 1.2}});
+    check(clusters.size() == 1 && clusters.front().points.size() == 3,
+          "clustering retains all member points");
+    const auto &cluster = clusters.front();
+    const double yaw = std::atan(1.0);
+    const auto world = ClusterTracker::transformClusterToWorld(cluster, 4.0, -3.0, yaw);
+    check(world.points.size() == cluster.points.size(), "world transform retains all member points");
+    for (size_t i = 0; i < world.points.size(); ++i)
+    {
+        const auto expected = ClusterTracker::transformPointToWorld(cluster.points[i], 4.0, -3.0, yaw);
+        check(std::hypot(world.points[i].x - expected.x, world.points[i].y - expected.y) < 1e-9,
+              "each cluster point is transformed to world coordinates");
+    }
+    check(std::abs(world.size_x - 0.2 * std::cos(yaw)) < 1e-9 &&
+              std::abs(world.size_y - 0.4 * std::cos(yaw)) < 1e-9 &&
+              std::abs(world.radius - 0.5 * std::hypot(world.size_x, world.size_y)) < 1e-9,
+          "world bounds and radius come from the rotated member points");
+    tracker.update({world}, 0.1);
+    check(tracker.tracks().front().radius == cfg.min_cluster_radius,
+          "new tracks keep the configured minimum radius");
+
+    auto point_free = makeCluster(2.0, 1.0);
+    point_free.size_x = 0.2;
+    const auto legacy_world = ClusterTracker::transformClusterToWorld(point_free, 4.0, -3.0, yaw);
+    check(legacy_world.size_x == point_free.size_x && legacy_world.size_y == point_free.size_y &&
+              legacy_world.radius == point_free.radius,
+          "world transform preserves geometry for a cluster without member points");
+}
+
 void testTrackerStaticVsDynamic()
 {
     ClusterTrackerConfig cfg;
@@ -655,18 +689,271 @@ void testSizeChangeDuringEgoTranslation()
 
     for (int frame = 0; frame < 8; ++frame)
     {
-        tracker.update({makeCluster(3.0, 0.10 * frame), makeCluster(5.0, 0.0)}, 0.1, ego);
+        auto target = makeCluster(3.0, 0.10 * frame);
+        auto wall = makeCluster(5.0, 0.0);
+        target.size_y = wall.size_y = 1.25;
+        tracker.update({target, wall}, 0.1, ego);
     }
     check(tracker.dynamicTracks().size() == 1, "target motion confirmed during ego translation");
-    auto target = makeCluster(3.0, 0.8);
+    auto target = makeCluster(3.0, 0.72);
     target.size_x += 0.20;
-    auto clipped = makeCluster(5.0, 0.20);
-    clipped.size_y += 0.20;
-    tracker.update({target, clipped}, 0.1, ego);
+    target.size_y = 1.25;
+    auto wall = makeCluster(5.0, 0.30);
+    wall.size_y = 1.45;
+    tracker.update({target, wall}, 0.1, ego);
     const auto tracks = tracker.tracks();
     check(tracks.size() == 2 && tracks[0].is_dynamic && tracks[1].speed < 0.01 &&
               tracks[1].pos_hist.size() == 1,
-          "ego translation tightens the size gate while preserving confirmed consistent motion");
+          "ego translation tightens the size gate for large clusters while preserving consistent motion");
+}
+
+void testPointVoteRejectsSlidingWallCrop()
+{
+    ClusterTrackerConfig cfg;
+    ClusterTracker baseline(cfg);
+    cfg.point_vote_enabled = true;
+    ClusterTracker tracker(cfg);
+
+    // Slide a fixed-width crop along a wall sampled every 8 cm in the world frame.
+    for (int frame = 0; frame < 10; ++frame)
+    {
+        std::vector<Point2D> points;
+        for (int i = frame; i < frame + 16; ++i)
+            points.push_back({-2.0, 0.08 * i});
+        const auto clusters = tracker.clusterPoints(points);
+        check(clusters.size() == 1, "the cropped wall is one cluster");
+        baseline.update(clusters, 0.1);
+        tracker.update(clusters, 0.1);
+        const auto tracks = tracker.tracks();
+        check(tracks.size() == 1 && !tracks.front().is_dynamic && tracks.front().dynamic_votes == 0,
+              "stationary wall points reject the sliding centroid's dynamic votes");
+    }
+    check(baseline.dynamicTracks().size() == 1,
+          "the wall centroid moving at 0.8 m/s passes centroid-only classification");
+}
+
+void testPointVoteRejectsAssociationIdSwitch()
+{
+    ClusterTrackerConfig cfg;
+    cfg.point_vote_enabled = true;
+    ClusterTracker tracker(cfg);
+
+    const std::vector<Point2D> static_object_a{{2.85, 0.0}, {2.95, 0.0}, {3.05, 0.0}, {3.15, 0.0}};
+    const std::vector<Point2D> static_object_b{{2.85, 0.85}, {2.95, 0.85}, {3.05, 0.85}, {3.15, 0.85}};
+    const auto object_a = tracker.clusterPoints(static_object_a);
+    const auto object_b = tracker.clusterPoints(static_object_b);
+    check(object_a.size() == 1 && object_b.size() == 1, "both static objects form single clusters");
+
+    for (int frame = 0; frame < 3; ++frame)
+        tracker.update(object_a, 0.1);
+    for (int frame = 0; frame < 5; ++frame)
+        tracker.update(object_b, 0.1);
+
+    const auto tracks = tracker.tracks();
+    check(tracks.size() == 1 && !tracks.front().is_dynamic,
+          "a one-frame association jump followed by stationary frames cannot confirm dynamic motion");
+}
+
+void testBidirectionalPointVoteRejectsMergingWall()
+{
+    ClusterTrackerConfig cfg;
+    cfg.point_vote_enabled = true;
+    cfg.min_track_frames = 2;
+    // Let the ten newly revealed points outvote the eight stationary points in the forward direction.
+    cfg.point_vote_ratio_thresh = 0.55;
+    ClusterTracker tracker(cfg);
+    cfg.point_vote_bidirectional = false;
+    ClusterTracker forward_only(cfg);
+
+    std::vector<Point2D> points;
+    for (int i = 0; i < 8; ++i)
+        points.push_back({2.0, 0.05 * i});
+    const auto reference = tracker.clusterPoints(points);
+    for (int i = 0; i < 10; ++i)
+        points.push_back({2.0, 0.45 + 0.05 * i});
+    const auto merged = tracker.clusterPoints(points);
+    check(reference.size() == 1 && merged.size() == 1, "the wall stays a single cluster as more points appear");
+
+    for (auto *wall_tracker : {&tracker, &forward_only})
+    {
+        wall_tracker->update(reference, 0.1);
+        wall_tracker->update(reference, 0.1);
+        wall_tracker->update(merged, 0.1);
+    }
+
+    const auto tracks = tracker.tracks();
+    check(tracks.size() == 1 && tracks.front().age_frames == 3 && !tracks.front().is_dynamic,
+          "the original eight wall points match stationary points in the reverse direction");
+    check(forward_only.dynamicTracks().size() == 1, "forward-only voting accepts the same wall merge");
+}
+
+void testBidirectionalPointVoteRejectsAsymmetricWallSlice()
+{
+    ClusterTrackerConfig cfg;
+    cfg.point_vote_enabled = true;
+    cfg.min_track_frames = 2;
+    ClusterTracker tracker(cfg);
+    cfg.point_vote_bidirectional = false;
+    ClusterTracker one_way(cfg);
+
+    // Both slices sample the same wall. Over 0.2 s, the median speed from the
+    // narrow slice to the wide slice is 0.40 m/s, versus 2.25 m/s in reverse.
+    const auto wide = tracker.clusterPoints({{2.0, 0.00}, {2.0, 0.03}, {2.0, 0.06}, {2.0, 0.09},
+                                             {2.0, 0.12}, {2.0, 0.15}, {2.0, 0.30}, {2.0, 0.48}});
+    const auto narrow = tracker.clusterPoints({{2.0, 0.54}, {2.0, 0.55}, {2.0, 0.56}, {2.0, 0.57}});
+    check(wide.size() == 1 && narrow.size() == 1, "each wall slice forms one cluster");
+
+    for (const bool shrinking : {true, false})
+    {
+        const auto &reference = shrinking ? wide : narrow;
+        const auto &current = shrinking ? narrow : wide;
+        for (auto *wall_tracker : {&tracker, &one_way})
+        {
+            wall_tracker->reset();
+            wall_tracker->update(reference, 0.1);
+            wall_tracker->update(reference, 0.1);
+            wall_tracker->update(current, 0.1);
+        }
+
+        check(one_way.dynamicTracks().size() == 1, "each direction independently accepts the wall slice change");
+        const auto tracks = tracker.tracks();
+        check(tracks.size() == 1 && tracks.front().age_frames == 3 && tracks.front().dynamic_votes == 0 &&
+                  !tracks.front().is_dynamic,
+              "bidirectional voting rejects a wall slice with asymmetric median speeds");
+    }
+}
+
+void testPointVoteAdaptsToYawRate()
+{
+    ClusterTrackerConfig cfg;
+    cfg.point_vote_enabled = true;
+    // At 3 m, the yaw margin is about 0.63 m/s. The 0.8 m/s artifact clears the
+    // resulting centroid speed threshold (0.68 m/s) but falls below the point threshold (0.88 m/s).
+    cfg.dynamic_speed_thresh = 0.05;
+    ClusterTracker artifact_tracker(cfg);
+    ClusterTracker straight_tracker(cfg);
+    ClusterTracker pedestrian_tracker(cfg);
+    cfg.point_vote_enabled = false;
+    ClusterTracker centroid_tracker(cfg);
+
+    EgoMotionContext turning;
+    turning.valid = true;
+    turning.yaw_rate = -1.5;
+    EgoMotionContext straight = turning;
+    straight.yaw_rate = 0.0;
+
+    for (int frame = 0; frame < 10; ++frame)
+    {
+        const double artifact_y = -0.28 + 0.08 * frame;
+        const auto artifact = artifact_tracker.clusterPoints(
+            {{2.85, artifact_y}, {2.95, artifact_y}, {3.05, artifact_y}, {3.15, artifact_y}});
+        const double pedestrian_y = -0.28 + 0.15 * frame;
+        const auto pedestrian = pedestrian_tracker.clusterPoints(
+            {{2.85, pedestrian_y}, {2.95, pedestrian_y}, {3.05, pedestrian_y}, {3.15, pedestrian_y}});
+        artifact_tracker.update(artifact, 0.1, turning);
+        straight_tracker.update(artifact, 0.1, straight);
+        centroid_tracker.update(artifact, 0.1, turning);
+        pedestrian_tracker.update(pedestrian, 0.1, turning);
+
+        const auto tracks = artifact_tracker.tracks();
+        check(tracks.size() == 1 && !tracks.front().is_dynamic,
+              "yaw-adapted point voting rejects tangential drift during a sharp ego turn");
+    }
+    check(straight_tracker.dynamicTracks().size() == 1, "the same drift passes point voting at zero yaw rate");
+    check(centroid_tracker.dynamicTracks().size() == 1, "the same drift passes centroid voting during the turn");
+    check(pedestrian_tracker.dynamicTracks().size() == 1, "point voting confirms a 1.5 m/s pedestrian during the turn");
+}
+
+void testPointVoteAcceptsCompactPedestrianWithSizeJitter()
+{
+    ClusterTrackerConfig cfg;
+    cfg.max_size_change_for_dynamic = 0.55;
+    cfg.size_change_ego_speed_gain = 3.0;
+    cfg.size_change_prediction_tolerance = 0.24;
+    ClusterTracker baseline(cfg);
+    cfg.point_vote_enabled = true;
+    ClusterTracker tracker(cfg);
+    EgoMotionContext ego;
+    ego.valid = true;
+    ego.vx = 2.0;
+
+    for (int frame = 0; frame < 8; ++frame)
+    {
+        const double y = 0.11 * frame;
+        const double half_width = 0.15 + 0.075 * (frame % 2);
+        const auto clusters = tracker.clusterPoints({{3.0 - half_width, y}, {3.0 + half_width, y},
+                                                      {2.95, y}, {3.05, y}});
+        check(clusters.size() == 1, "the compact pedestrian is one cluster throughout size jitter");
+        baseline.update(clusters, 0.1, ego);
+        tracker.update(clusters, 0.1, ego);
+    }
+    const auto dynamic = tracker.dynamicTracks();
+    check(dynamic.size() == 1 && dynamic.front().pos_hist.size() == 8,
+          "point voting confirms a pedestrian moving at 1.1 m/s through 15 cm size jitter");
+    check(baseline.dynamicTracks().empty() && baseline.tracks().front().pos_hist.size() == 1,
+          "the legacy tightened size gate still resets a compact track at high ego speed");
+
+    auto target = makeCluster(3.0, 0.88);
+    tracker.update({target}, 0.1, ego);
+    const auto without_points = tracker.tracks().front();
+    check(!without_points.is_dynamic && without_points.dynamic_votes >= cfg.min_track_frames - 1,
+          "missing point evidence clears dynamic classification immediately despite accumulated votes");
+
+    target.cy += 0.11;
+    target.size_x += 0.65;
+    tracker.update({target}, 0.1, ego);
+    const auto tracks = tracker.tracks();
+    check(tracks.size() == 1 && !tracks.front().is_dynamic && tracks.front().pos_hist.size() == 1,
+          "abrupt changes above the absolute size limit still reset compact tracks");
+    check(tracks.front().age_frames == 1, "crop slip restarts track age at one frame");
+}
+
+void testPointVoteRequiresThreeFrames()
+{
+    ClusterTrackerConfig cfg;
+    cfg.point_vote_enabled = true;
+    cfg.min_track_frames = 2;
+    cfg.dynamic_speed_thresh = 0.05;
+    cfg.min_displacement_for_dynamic = 0.02;
+    ClusterTracker tracker(cfg);
+
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        const double y = 0.06 * frame;
+        const auto clusters = tracker.clusterPoints({{2.85, y}, {2.95, y}, {3.05, y}, {3.15, y}});
+        tracker.update(clusters, 0.1);
+        if (frame == 1)
+        {
+            const auto tracks = tracker.tracks();
+            check(tracks.size() == 1 && tracks.front().dynamic_votes == 0 && !tracks.front().is_dynamic,
+                  "a two-frame point history cannot vote on a 6 cm shift");
+        }
+    }
+    check(tracker.dynamicTracks().size() == 1, "point voting can confirm motion on the third frame");
+}
+
+void testPointVoteRejectsTinySplitCluster()
+{
+    ClusterTrackerConfig cfg;
+    cfg.cluster_min_points = 3;
+    cfg.point_vote_enabled = true;
+    ClusterTracker tracker(cfg);
+    cfg.point_vote_min_valid_points = 3;
+    ClusterTracker lower_minimum(cfg);
+
+    for (int frame = 0; frame < 8; ++frame)
+    {
+        const double y = 0.11 * frame;
+        const auto clusters = tracker.clusterPoints({{2.95, y}, {3.0, y}, {3.05, y}});
+        check(clusters.size() == 1, "the three-point split is one cluster");
+        tracker.update(clusters, 0.1);
+        lower_minimum.update(clusters, 0.1);
+    }
+    const auto tracks = tracker.tracks();
+    check(tracks.size() == 1 && !tracks.front().is_dynamic && tracks.front().dynamic_votes == 0,
+          "three valid points cannot confirm a tiny split cluster with the default minimum");
+    check(lower_minimum.dynamicTracks().size() == 1,
+          "the same split cluster passes point voting with a three-point minimum");
 }
 
 void testParallelSafePassAndPerpendicularCrossing()
@@ -782,6 +1069,7 @@ int main()
     try
     {
         testFilteringAndClustering();
+        testWorldClusterGeometry();
         testTrackerStaticVsDynamic();
         testIntentPredictor();
         testRiskHeadOnAndHysteresis();
@@ -796,6 +1084,14 @@ int main()
         testWallCropSlipSuppression();
         testPostRotationSuppression();
         testSizeChangeDuringEgoTranslation();
+        testPointVoteRejectsSlidingWallCrop();
+        testPointVoteRejectsAssociationIdSwitch();
+        testBidirectionalPointVoteRejectsMergingWall();
+        testBidirectionalPointVoteRejectsAsymmetricWallSlice();
+        testPointVoteAdaptsToYawRate();
+        testPointVoteAcceptsCompactPedestrianWithSizeJitter();
+        testPointVoteRequiresThreeFrames();
+        testPointVoteRejectsTinySplitCluster();
         testParallelSafePassAndPerpendicularCrossing();
         testOdomDropoutProtection();
         std::cout << g_checks << " intent_safety_guard checks passed\n";
