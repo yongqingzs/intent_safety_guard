@@ -634,17 +634,26 @@ class ClusterTracker
         if (tr.point_hist.size() < 3)
             return false;
 
-        const size_t gap = std::min(tr.point_hist.size() - 1,
-                                    static_cast<size_t>(std::max(1, cfg_.point_vote_frame_gap)));
-        const size_t ref_idx = tr.point_hist.size() - 1 - gap;
+        const size_t last = tr.point_hist.size() - 1;
+        const size_t base_gap = std::min(last, static_cast<size_t>(std::max(1, cfg_.point_vote_frame_gap)));
         const auto &curr = tr.point_hist.back();
+        const auto &base_ref = tr.point_hist[last - base_gap];
+        const double base_dt = curr.t_sec - base_ref.t_sec;
+        if (base_dt <= 1e-3)
+            return false;
+
+        const double base_speed = std::hypot(curr.cx - base_ref.cx, curr.cy - base_ref.cy) / base_dt;
+        // Give slow targets more time to move past points in their previous footprint.
+        const size_t gap = base_speed < 0.80 ? std::min(last, base_gap + 2) : base_gap;
+        const size_t ref_idx = last - gap;
         const auto &ref = tr.point_hist[ref_idx];
         const double dt_gap = curr.t_sec - ref.t_sec;
         if (dt_gap <= 1e-3 || curr.pts.empty() || ref.pts.empty())
             return false;
 
         const Point2D v_box{(curr.cx - ref.cx) / dt_gap, (curr.cy - ref.cy) / dt_gap};
-        if (std::hypot(v_box.x, v_box.y) < 1e-6)
+        const double v_box_norm = std::hypot(v_box.x, v_box.y);
+        if (v_box_norm < 1e-6)
             return false;
 
         const double margin = std::max(0.0, yaw_speed_margin);
@@ -668,16 +677,18 @@ class ClusterTracker
             }
         }
 
-        const auto &prev = tr.point_hist[tr.point_hist.size() - 2];
+        const auto &prev = tr.point_hist[last - 1];
         const double dt_last = curr.t_sec - prev.t_sec;
         if (dt_last <= 1e-3)
             return false;
-        const double v_box_norm = std::hypot(v_box.x, v_box.y);
-        const double recent_proj = ((curr.cx - prev.cx) * (v_box.x / v_box_norm) +
-                                    (curr.cy - prev.cy) * (v_box.y / v_box_norm)) /
-                                   dt_last;
-        if (recent_proj < 0.5 * eff_vel_thresh)
-            return false;
+        if (!tr.obs.is_dynamic)
+        {
+            const double recent_proj = ((curr.cx - prev.cx) * (v_box.x / v_box_norm) +
+                                        (curr.cy - prev.cy) * (v_box.y / v_box_norm)) /
+                                       dt_last;
+            if (recent_proj < 0.35 * eff_vel_thresh)
+                return false;
+        }
 
         const auto checkDirection = [&](const std::vector<Point2D> &src_pts,
                                         const std::vector<Point2D> &dst_pts,
@@ -743,6 +754,7 @@ class ClusterTracker
     void updateDynamicVote(InternalTrack &tr, const EgoMotionContext &ego) const
     {
         auto &obs = tr.obs;
+        const bool was_dynamic = obs.is_dynamic;
         const double dist = std::hypot(obs.x - ego.x, obs.y - ego.y);
         const double yaw_speed_margin = ego.valid ? cfg_.yaw_rate_speed_gain * effective_abs_wz_ * dist : 0.0;
         const double eff_speed_thresh = cfg_.dynamic_speed_thresh + yaw_speed_margin;
@@ -785,9 +797,11 @@ class ClusterTracker
             obs.dynamic_votes -= 1;
         }
 
-        obs.is_dynamic = motion_allowed &&
-                         (obs.age_frames >= cfg_.min_track_frames) &&
-                         (obs.dynamic_votes >= std::max(1, cfg_.min_track_frames - 1));
+        const int hold_threshold = std::max(1, cfg_.min_track_frames - 1);
+        const int rise_threshold = cfg_.point_vote_enabled ? cfg_.min_track_frames : hold_threshold;
+        obs.is_dynamic = obs.age_frames >= cfg_.min_track_frames &&
+                         (was_dynamic ? !edge_drift_suppressed && obs.dynamic_votes >= hold_threshold
+                                      : motion_allowed && obs.dynamic_votes >= rise_threshold);
     }
 
     ClusterTrackerConfig cfg_;

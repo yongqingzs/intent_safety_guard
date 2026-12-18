@@ -746,19 +746,22 @@ void testPointVoteRejectsAssociationIdSwitch()
 
     for (int frame = 0; frame < 3; ++frame)
         tracker.update(object_a, 0.1);
+    const auto initial = tracker.tracks().front();
     for (int frame = 0; frame < 5; ++frame)
+    {
         tracker.update(object_b, 0.1);
-
-    const auto tracks = tracker.tracks();
-    check(tracks.size() == 1 && !tracks.front().is_dynamic,
-          "a one-frame association jump followed by stationary frames cannot confirm dynamic motion");
+        const auto tracks = tracker.tracks();
+        check(tracks.size() == 1 && tracks.front().id == initial.id &&
+                  !tracks.front().is_dynamic && tracks.front().dynamic_votes == 0,
+              "an unconfirmed track earns no votes from an association jump or subsequent stationary frames");
+    }
 }
 
 void testBidirectionalPointVoteRejectsMergingWall()
 {
     ClusterTrackerConfig cfg;
     cfg.point_vote_enabled = true;
-    cfg.min_track_frames = 2;
+    cfg.min_track_frames = 1;  // Isolate the point vote on the merge frame.
     // Let the ten newly revealed points outvote the eight stationary points in the forward direction.
     cfg.point_vote_ratio_thresh = 0.55;
     ClusterTracker tracker(cfg);
@@ -791,7 +794,7 @@ void testBidirectionalPointVoteRejectsAsymmetricWallSlice()
 {
     ClusterTrackerConfig cfg;
     cfg.point_vote_enabled = true;
-    cfg.min_track_frames = 2;
+    cfg.min_track_frames = 1;  // Isolate the point vote on the slice change.
     ClusterTracker tracker(cfg);
     cfg.point_vote_bidirectional = false;
     ClusterTracker one_way(cfg);
@@ -896,8 +899,8 @@ void testPointVoteAcceptsCompactPedestrianWithSizeJitter()
     auto target = makeCluster(3.0, 0.88);
     tracker.update({target}, 0.1, ego);
     const auto without_points = tracker.tracks().front();
-    check(!without_points.is_dynamic && without_points.dynamic_votes >= cfg.min_track_frames - 1,
-          "missing point evidence clears dynamic classification immediately despite accumulated votes");
+    check(without_points.is_dynamic && without_points.dynamic_votes == dynamic.front().dynamic_votes - 1,
+          "missing point evidence decays one vote while the pedestrian remains dynamic");
 
     target.cy += 0.11;
     target.size_x += 0.65;
@@ -905,7 +908,118 @@ void testPointVoteAcceptsCompactPedestrianWithSizeJitter()
     const auto tracks = tracker.tracks();
     check(tracks.size() == 1 && !tracks.front().is_dynamic && tracks.front().pos_hist.size() == 1,
           "abrupt changes above the absolute size limit still reset compact tracks");
-    check(tracks.front().age_frames == 1, "crop slip restarts track age at one frame");
+    check(tracks.front().age_frames == 1 && tracks.front().dynamic_votes == 0,
+          "crop slip restarts track age at one frame and clears dynamic votes");
+}
+
+void testPointVoteRejectsTwoFrameMotionNoise()
+{
+    ClusterTrackerConfig cfg;
+    cfg.point_vote_enabled = true;
+    cfg.min_displacement_for_dynamic = 0.08;
+    ClusterTracker tracker(cfg);
+
+    const auto update_at = [&](double y)
+    {
+        tracker.update(tracker.clusterPoints({{2.85, y}, {2.95, y}, {3.05, y}, {3.15, y}}), 0.1);
+    };
+    for (int frame = 0; frame < 4; ++frame)
+        update_at(0.0);
+
+    for (int frame = 1; frame <= 2; ++frame)
+    {
+        update_at(0.16 * frame);
+        const auto tracks = tracker.tracks();
+        check(tracks.size() == 1 && tracks.front().dynamic_votes == frame && !tracks.front().is_dynamic,
+              "two passing motion votes on an established track cannot activate dynamic classification");
+    }
+
+    for (int remaining_votes : {1, 0})
+    {
+        update_at(0.32);
+        const auto tracks = tracker.tracks();
+        check(tracks.size() == 1 && tracks.front().dynamic_votes == remaining_votes && !tracks.front().is_dynamic,
+              "votes from transient motion decay while the track stays static");
+    }
+}
+
+void testPointVoteRefreshesThroughPedestrianHesitation()
+{
+    ClusterTrackerConfig cfg;
+    cfg.point_vote_enabled = true;
+    cfg.point_vote_ratio_thresh = 0.55;
+    cfg.point_vote_min_median_speed = 0.20;
+    ClusterTracker tracker(cfg);
+
+    const auto update_at = [&](double y)
+    {
+        tracker.update(tracker.clusterPoints({{2.85, y}, {2.95, y}, {3.05, y}, {3.15, y}}), 0.1);
+    };
+    for (int frame = 0; frame < 6; ++frame)
+        update_at(0.065 * frame);
+
+    const auto moving = tracker.dynamicTracks();
+    check(moving.size() == 1 && moving.front().dynamic_votes < cfg.min_track_frames + 4,
+          "point voting confirms the slow pedestrian with room to earn another vote");
+    const auto &pedestrian = moving.front();
+
+    // The last step is zero, but the cloud has moved 0.26 m over the adaptive 0.5 s gap.
+    update_at(0.325);
+    const auto hesitating = tracker.tracks();
+    check(hesitating.size() == 1 && hesitating.front().id == pedestrian.id &&
+              hesitating.front().is_dynamic && hesitating.front().dynamic_votes == pedestrian.dynamic_votes + 1,
+          "a confirmed pedestrian earns a point vote through a one-frame hesitation");
+
+    update_at(0.875);
+    const auto jumped = tracker.tracks();
+    check(jumped.size() == 1 && jumped.front().id == pedestrian.id && jumped.front().is_dynamic &&
+              jumped.front().dynamic_votes == hesitating.front().dynamic_votes - 1,
+          "an implausible single-step jump rejects a point vote even after confirmation");
+}
+
+void testDynamicVotesDecayWhenPedestrianPauses()
+{
+    ClusterTrackerConfig cfg;
+    cfg.point_vote_enabled = true;
+    cfg.point_vote_ratio_thresh = 0.55;
+    cfg.point_vote_min_median_speed = 0.20;
+    ClusterTracker tracker(cfg);
+
+    std::vector<Cluster2D> clusters;
+    for (int frame = 0; frame < 10; ++frame)
+    {
+        const double y = 0.11 * frame;
+        clusters = tracker.clusterPoints({{2.85, y}, {2.95, y}, {3.05, y}, {3.15, y}});
+        tracker.update(clusters, 0.1);
+    }
+    const auto moving = tracker.dynamicTracks();
+    check(moving.size() == 1, "point voting confirms a moving pedestrian before the pause");
+    const auto &pedestrian = moving.front();
+
+    // Earlier movement can still vote until the stationary frames fill the adaptive gap.
+    for (int frame = 0; frame < cfg.point_vote_frame_gap + 1; ++frame)
+        tracker.update(clusters, 0.1);
+    const auto paused = tracker.tracks();
+    check(paused.size() == 1 && paused.front().id == pedestrian.id && paused.front().is_dynamic,
+          "the pedestrian keeps its dynamic track as the pause fills the point history");
+
+    const int dynamic_threshold = std::max(1, cfg.min_track_frames - 1);
+    const int starting_votes = paused.front().dynamic_votes;
+    check(starting_votes > dynamic_threshold,
+          "the paused pedestrian has votes above the falling threshold before motion leaves the point history");
+
+    for (int frame = 1; frame <= starting_votes + 1; ++frame)
+    {
+        tracker.update(clusters, 0.1);
+        const auto tracks = tracker.tracks();
+        check(tracks.size() == 1 && tracks.front().id == pedestrian.id,
+              "the paused pedestrian keeps its track ID");
+        const int remaining_votes = std::max(0, starting_votes - frame);
+        check(tracks.front().dynamic_votes == remaining_votes,
+              "a paused pedestrian loses one vote per frame until zero");
+        check(tracks.front().is_dynamic == (remaining_votes >= dynamic_threshold),
+              "the paused pedestrian stays dynamic until its votes fall below the threshold");
+    }
 }
 
 void testPointVoteRequiresThreeFrames()
@@ -917,9 +1031,10 @@ void testPointVoteRequiresThreeFrames()
     cfg.min_displacement_for_dynamic = 0.02;
     ClusterTracker tracker(cfg);
 
-    for (int frame = 0; frame < 3; ++frame)
+    for (int frame = 0; frame < 4; ++frame)
     {
-        const double y = 0.06 * frame;
+        // The 0.10 m/s final step clears 35% of the threshold while the point history still shows motion.
+        const double y = frame == 3 ? 0.13 : 0.06 * frame;
         const auto clusters = tracker.clusterPoints({{2.85, y}, {2.95, y}, {3.05, y}, {3.15, y}});
         tracker.update(clusters, 0.1);
         if (frame == 1)
@@ -928,8 +1043,49 @@ void testPointVoteRequiresThreeFrames()
             check(tracks.size() == 1 && tracks.front().dynamic_votes == 0 && !tracks.front().is_dynamic,
                   "a two-frame point history cannot vote on a 6 cm shift");
         }
+        if (frame == 2)
+        {
+            const auto tracks = tracker.tracks();
+            check(tracks.size() == 1 && tracks.front().dynamic_votes == 1 && !tracks.front().is_dynamic,
+                  "three point frames yield the first eligible vote");
+        }
     }
-    check(tracker.dynamicTracks().size() == 1, "point voting can confirm motion on the third frame");
+    check(tracker.dynamicTracks().size() == 1,
+          "the relaxed recent projection lets the second eligible vote confirm motion");
+}
+
+void testAdaptivePointVoteConfirmsSlowPedestrian()
+{
+    ClusterTrackerConfig cfg;
+    cfg.point_vote_enabled = true;
+    cfg.point_vote_ratio_thresh = 0.60;
+    cfg.point_vote_min_median_speed = 0.22;
+    cfg.min_displacement_for_dynamic = 0.10;
+    ClusterTracker adaptive(cfg);
+    cfg.history_length = cfg.point_vote_frame_gap + 1;
+    ClusterTracker short_history(cfg);
+
+    for (int frame = 0; frame < 10; ++frame)
+    {
+        // At 0.45 m/s the 0.17 m footprint overlaps after 0.3 s. A 0.5 s gap
+        // lets four of the six points clear the speed threshold in each direction.
+        const double y = 0.045 * frame;
+        const auto clusters = adaptive.clusterPoints({{2.95, y}, {3.05, y},
+                                                       {2.95, y + 0.085}, {3.05, y + 0.085},
+                                                       {2.95, y + 0.17}, {3.05, y + 0.17}});
+        check(clusters.size() == 1, "the overlapping pedestrian footprint forms one cluster");
+        adaptive.update(clusters, 0.1);
+        short_history.update(clusters, 0.1);
+    }
+
+    const auto short_tracks = short_history.tracks();
+    check(short_tracks.size() == 1 && short_tracks.front().speed >= cfg.dynamic_speed_thresh &&
+              short_tracks.front().y - short_tracks.front().pos_hist.front().y >= cfg.min_displacement_for_dynamic &&
+              short_tracks.front().dynamic_votes == 0 && !short_tracks.front().is_dynamic,
+          "overlapping points reject motion with only 0.3 s of history despite passing centroid gates");
+    const auto dynamic = adaptive.dynamicTracks();
+    check(dynamic.size() == 1 && dynamic.front().dynamic_votes >= cfg.min_track_frames,
+          "the longer adaptive gap confirms the slow pedestrian");
 }
 
 void testPointVoteRejectsTinySplitCluster()
@@ -1090,7 +1246,11 @@ int main()
         testBidirectionalPointVoteRejectsAsymmetricWallSlice();
         testPointVoteAdaptsToYawRate();
         testPointVoteAcceptsCompactPedestrianWithSizeJitter();
+        testPointVoteRejectsTwoFrameMotionNoise();
+        testPointVoteRefreshesThroughPedestrianHesitation();
+        testDynamicVotesDecayWhenPedestrianPauses();
         testPointVoteRequiresThreeFrames();
+        testAdaptivePointVoteConfirmsSlowPedestrian();
         testPointVoteRejectsTinySplitCluster();
         testParallelSafePassAndPerpendicularCrossing();
         testOdomDropoutProtection();

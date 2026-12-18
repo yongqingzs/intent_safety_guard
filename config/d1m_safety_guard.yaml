@@ -49,9 +49,9 @@ intent_safety_guard:
       point_vote_enabled: true
       point_vote_frame_gap: 3
       point_vote_vel_thresh: 0.25
-      point_vote_ratio_thresh: 0.75
+      point_vote_ratio_thresh: 0.55
       point_vote_min_valid_points: 4
-      point_vote_min_median_speed: 0.25
+      point_vote_min_median_speed: 0.20
       point_vote_bidirectional: true
 
     # 4-intent Markov predictor (FORWARD, LEFT, RIGHT, STOP)
@@ -99,7 +99,7 @@ intent_safety_guard:
       crowd_count_threshold: 3
       trigger_confirm_frames: 2
       imminent_ttc: 0.8
-      clear_hold_duration: 0.8
+      clear_hold_duration: 1.2
       person_extra_radius: 0.15
       person_ttc_scale: 1.25
       person_near_corridor_dist: 1.8
